@@ -292,6 +292,16 @@ end)
 | Boxes answered by running the command of the button | 12 of 12 closed, about 600 ms after the question | BG3 4.1.1.7854485 (Steam build 27290467), Script Extender 33.0.0.0 |
 | The same buttons by the logical inputs `UIAccept` and `UICancel` | 0 of 2: the box stayed open until the command closed it | the same |
 
+The arguments of the events that a box raises, heard once each with the host standing and controlled:
+
+| Box | Event |
+| --- | --- |
+| `OpenMessageBoxYesNo` | `MessageBoxYesNoClosed(character, text, 1)` for Yes and `0` for No, as numbers |
+| `OpenMessageBoxChoice` | `MessageBoxChoiceClosed(character, text, button)` with the text of the button |
+| `OpenMessageBox` | `MessageBoxClosed(character, text)` |
+
+`text` is the one that the script gave, and `character` carries the name of its template before the GUID. `example.message-box-answers` in the example mod repeats these four boxes and puts the raw arguments in the text of each assertion. In that form it has not run in the game yet.
+
 So the driver only runs the command and has no option for the keys. The wait of five polls of 100 ms before an answer is part of those 600 ms.
 
 ### Fights, one turn at a time
@@ -391,6 +401,22 @@ drops:Ask(dagger)
 ```
 
 Each item gets its next order after 1 s and is given up after 5 s with a warning. `drops:Empty(items, give, done)` lets go of everything that `items()` returns, and hands what will not fall to `give(item)`. `ordered.Native(paused)` takes a function that says whether a level is changing: BG3 answers then that nothing exists.
+
+#### Who answered a message box?
+
+BG3 sends a box to the player of the character and does not say afterwards who was asked: the event that closes it names the character that this player controls at that moment. A rule that asks a fallen companion hears the name of the selected hero. `MessageBoxAnswers` opens the boxes, remembers who was asked and gives the answer back to that character:
+
+```lua
+local boxes = Mods.BG3InGameHarness.MessageBoxAnswers.Shared()
+boxes:On("YesNo", function(asked, text, value)
+    if text == "Spend the charge?" and value == 1 then spendTheCharge(asked) end
+end)
+boxes:Ask("YesNo", companion, "Spend the charge?")
+```
+
+The kinds are `"YesNo"`, `"Choice"` (with the texts of both buttons as last arguments of `Ask`) and `"Ok"`. The file needs no other module of the harness.
+
+Measured in the game: with a companion that nobody controlled, the event named the controlled hero, and this module returned Yes and No to the companion. Only read in the executable: BG3 opens the box without looking at whether the character is down or controlled, and it drops a second box with the same text for the same player while the first one stands. For that reason two characters with the same question are asked one after the other here. The offline tests cover this case and the game has not run it.
 
 #### Reading, skipping and halving a functor
 

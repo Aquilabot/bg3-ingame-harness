@@ -48,6 +48,14 @@
       "timeoutMs": 360000,
       "launch": { "kind": "runtime", "fixtureId": "baseline" },
       "requiredAssertionIds": ["host-entity", "host-party-member"]
+    },
+    {
+      "id": "example.message-box-answers",
+      "ownerModUuid": "cd639062-7736-457d-aa6a-c364979b8921",
+      "savePolicy": "never",
+      "timeoutMs": 180000,
+      "launch": { "kind": "runtime", "fixtureId": "baseline" },
+      "requiredAssertionIds": ["yes-heard", "no-heard", "choice-heard", "one-button-heard"]
     }
   ]
 }
