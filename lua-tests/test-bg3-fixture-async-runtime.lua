@@ -28,10 +28,12 @@ end
 
 Mods = { BG3InGameHarness = { EntityIdentity = dofile(ROOT .. "Server/EntityIdentity.lua") } }
 Ext = { Timer = {
+    MonotonicTime = function() return now end,
     WaitForRealtime = schedule,
     Cancel = function(id) timers[id] = nil end
 } }
 Osi = {
+    GetHostCharacter = function() return ACTOR end, IsPlayer = function(actor) return actor == ACTOR and 1 or 0 end,
     Exists = function(actor) assert(actor == ACTOR); return 1 end,
     HasPassive = function(_, id) return passives[id] and 1 or 0 end,
     HasSpell = function(_, id) return spells[id] and 1 or 0 end,
@@ -134,6 +136,39 @@ close()
 advance(500)
 assert(isClean(), "Cleanup mistook a preexisting passive's delayed spell for an owned grant")
 assert(passives.GrantSpell and spells.Inherited, "Cleanup removed a preexisting passive's spell")
+
+-- A spell that leaves after the first look is granted once, and what is missing is printed.
+fixture = reset()
+local printed = {}
+Ext.Utils = { GenerateGuid = dofile('lua-tests/fixtures/cast-request.lua').Guid, Print = function(text) printed[#printed + 1] = text end }
+ready = 0
+schedule(120, function() spells.ExistingSpell = nil end)
+fixture:PrepareActor(ACTOR, { Passives = { "GrantSpell" }, Spells = { "ExistingSpell" } }, function() ready = ready + 1 end)
+spells.ExistingSpell = nil
+advance(1000)
+assert(ready == 1 and table.concat(adds, ",") == "ExistingSpell" and #printed == 0, "A lost spell was not granted once")
+close()
+advance(2000)
+assert(isClean() and not spells.ExistingSpell, "The spell that the fixture granted stayed")
+fixture = reset()
+rejectGrant = true
+fixture:PrepareActor(ACTOR, { Passives = { "Unavailable" }, Spells = { "ExistingSpell" } }, function() error("Missing passive was accepted") end)
+advance(6000)
+assert(#errors == 1 and #printed == 1 and printed[1]:find("misses after 4000 ms: passive Unavailable", 1, true)
+    and not printed[1]:find("ExistingSpell", 1, true), "The log does not name what is missing: " .. tostring(printed[1]))
+close()
+
+-- A one minute status ends after 60 s: its wait must be allowed and stay bounded.
+fixture = reset()
+local minuteEnded = 0
+schedule(65000, function() passives.MinuteOver = true end)
+fixture:WaitUntil("one minute duration ended", function() return passives.MinuteOver == true end, function() minuteEnded = now end, 75000)
+advance(80000)
+assert(minuteEnded == 65000 and #errors == 0, "A wait longer than one minute was not honored")
+for _, invalid in ipairs({ 300001, 99, math.huge, 0/0, "75000" }) do
+    assert(not pcall(fixture.WaitUntil, fixture, "unbounded", function() return true end, function() end, invalid), "Unbounded wait accepted")
+end
+close()
 
 -- The caller's actor-specific initialization check must precede both baseline reads and grants.
 local originalHasPassive, originalAddPassive, originalAddSpell = Osi.HasPassive, Osi.AddPassive, Osi.AddSpell
@@ -257,6 +292,9 @@ assert(#castRequests == 1 and rounds == 1 and unsubscribed == 91, "Closed fixtur
 
 fixture = reset()
 fixture:CastSpell(ACTOR, "MissingSpell", TARGET)
+advance(now + 2900)
+assert(#castRequests == 1 and #errors == 0, "An absent spell failed before its bounded wait")
+advance(now + 200)
 assert(#castRequests == 1 and #errors == 1 and errors[1].Message:find("MissingSpell", 1, true))
 Osi.IsInForceTurnBasedMode = function() return 0 end
 assert(not pcall(function() fixture:EndForceTurnBasedTurn(ACTOR) end), "Fixture submitted an FTB action outside FTB")
@@ -283,6 +321,71 @@ end
 Osi.Exists = function(actor) return existing[actor] == false and 0 or 1 end
 Osi.IsDead = function(actor) return alive[actor] == false and 1 or 0 end
 Ext.Stats.Get = function() return { SpellType = "Target" } end
+-- A spell from a new boost or status enters SpellBook some ticks after the grant.
+for _, method in ipairs({ "CastSpell", "CastSpellTargets" }) do
+    fixture = reset()
+    local before = #castRequests
+    fixture[method](fixture, ACTOR, "LateSpell", method == "CastSpell" and TARGET or { TARGET })
+    schedule(450, function()
+        caster.SpellBook.Spells[2] = { Id = { Prototype = "LateSpell", OriginatorPrototype = "LateSpell", SourceType = "Boost" } }
+    end)
+    advance(400)
+    assert(#castRequests == before and #errors == 0, "The request preceded its SpellBook entry")
+    advance(4000)
+    assert(#castRequests == before + 1 and #errors == 0, "A late SpellBook entry was not cast once")
+    caster.SpellBook.Spells[2] = nil
+    close()
+end
+
+-- BG3 holds the request of an NPC while the players hold the Force Turn Based turn, so the
+-- fixture ends that turn after queueing it.
+local yieldCases = 0
+local function yielding(variant)
+    yieldCases = yieldCases + 1
+    local ALLY = SECOND
+    local names = { "GetHostCharacter", "IsPlayer", "IsInForceTurnBasedMode", "IsInCombat", "DB_PartyMembers" }
+    local host, ally, saved = { TurnBased = { IsActiveCombatTurn = true } }, { TurnBased = {} }, {}
+    for _, name in ipairs(names) do saved[name] = Osi[name] end
+    local get, utils, json = Ext.Entity.Get, Ext.Utils, Ext.Json
+    local lines, order = {}, {}
+    Ext.Entity.Get = function(actor)
+        return ({ [ACTOR] = caster, [TARGET] = destination, [THIRD] = host, [ALLY] = ally })[actor]
+    end
+    Ext.Utils = { GenerateGuid = dofile('lua-tests/fixtures/cast-request.lua').Guid, Print = function(line) lines[#lines + 1] = line end }
+    Ext.Json = { Stringify = function() return "" end }
+    Osi.GetHostCharacter = function() return "Tav_" .. THIRD end
+    Osi.IsPlayer = function(actor) return (actor ~= ACTOR or variant == "player") and 1 or 0 end
+    Osi.IsInCombat = function() return variant == "combat" and 1 or 0 end
+    -- An NPC answers nil, never 0.
+    Osi.IsInForceTurnBasedMode = function(actor)
+        if actor == ACTOR and variant ~= "player" then return nil end
+        return variant ~= "outside" and actor ~= TARGET and 1 or 0
+    end
+    Osi.DB_PartyMembers = { Get = function() return { { "Tav_" .. THIRD }, { ALLY }, { TARGET } } end }
+    if variant == "world-turn" then host.TurnBased.IsActiveCombatTurn, ally.TurnBased.IsActiveCombatTurn = false, false end
+    fixture = reset()
+    caster.SpellCastIsCasting = nil
+    local function logged(name) return setmetatable({}, { __newindex = function(t, k, v) order[#order + 1] = name; rawset(t, k, v) end }) end
+    local requests, ends = logged("cast"), logged("end")
+    local cast, zone = Ext.System.ServerCastRequest, Ext.System.ServerFTBZone
+    Ext.System.ServerCastRequest, Ext.System.ServerFTBZone = { NetworkStartRequests = requests }, { SetTurnActionsCompleted = ends }
+    if variant == "targets" then fixture:CastSpellTargets(ACTOR, "KnownSpell", { TARGET })
+    else fixture:CastSpell(ACTOR, "KnownSpell", TARGET) end
+    advance(now + 1000)
+    assert(#errors == 0 and #requests == 1, variant .. ": the request was not queued once")
+    if variant == "npc" or variant == "targets" then
+        assert(#ends == 2 and ends[1].Entity == host and ends[2].Entity == ally and ends[1].ActionsCompleted and #lines == 1,
+            variant .. ": every player ends its turn once")
+        assert(order[1] == "cast", variant .. ": the turn ended before the request was queued")
+    else assert(#ends == 0 and #lines == 0, variant .. ": a turn was ended without need") end
+    close()
+    Ext.System.ServerCastRequest, Ext.System.ServerFTBZone = cast, zone
+    Ext.Entity.Get, Ext.Utils, Ext.Json = get, utils, json
+    for _, name in ipairs(names) do Osi[name] = saved[name] end
+end
+for _, variant in ipairs({ "npc", "targets", "player", "outside", "combat", "world-turn" }) do yielding(variant) end
+print("BG3 fixture turn yield: " .. yieldCases .. " cases passed")
+
 local multiCases = 0
 local function multi(variant)
     multiCases = multiCases + 1
@@ -317,7 +420,7 @@ local function multi(variant)
     elseif variant == "closed" then
         close(); caster.SpellCastIsCasting = nil
     end
-    advance(now + 400)
+    advance(now + (variant == "missing-spell" and 3400 or 400))
     local added = #castRequests - before
     if variant == "pass" or variant == "busy" then
         assert(called and added == 1 and #errors == 0, "Multi-target request was not dispatched: " .. variant)
@@ -353,4 +456,67 @@ do
     assert(#single.Targets == 1 and single.Targets[1].Target == destination, "Single request builder changed")
 end
 print("BG3 multi-target fixture: " .. multiCases .. " cases passed")
+-- A CreateAt character reads Constitution 0 at first. A passive added then ends as two
+-- Passive entities with doubled boosts, and boosts always arrive after HasPassive reads 1.
+do
+    local SPAWNED = "dddddddd-bbbb-cccc-dddd-eeeeeeeeeeee"
+    local world
+    local saved = { Get = Ext.Entity.Get, Exists = Osi.Exists, HasPassive = Osi.HasPassive, AddPassive = Osi.AddPassive }
+    Ext.Entity.Get = function(actor)
+        if actor ~= SPAWNED then return saved.Get(actor) end
+        return { PassiveContainer = { Passives = world.Passives } }
+    end
+    Osi.GetPosition = function() return 0, 0, 0 end
+    Osi.FindValidPosition = function(x, y, z) return x, y, z end
+    Osi.CreateAt = function() world.CreatedAt = now; return SPAWNED end
+    Osi.RequestDeleteTemporary = function() end
+    Osi.RequestDelete = function() end
+    Osi.IsItem, Osi.IsCharacter = function() return 1 end, function() return 0 end
+    Osi.Exists = function(actor) if actor == SPAWNED then return 1 end; return saved.Exists(actor) end
+    Osi.GetLevel = function() return 1 end
+    Osi.GetAbility = function(actor, ability)
+        assert(actor == SPAWNED and ability == "Constitution")
+        return now - world.CreatedAt >= world.StatsMs and 10 or 0
+    end
+    Osi.HasPassive = function(_, id)
+        for _, entity in ipairs(world.Passives) do if entity.Passive.PassiveId == id then return 1 end end
+        return 0
+    end
+    Osi.AddPassive = function(_, id)
+        world.AddedAt = now
+        local copies = (world.Force or now - world.CreatedAt < world.StatsMs) and 2 or 1
+        for _ = 1, copies do world.Passives[#world.Passives + 1] = { Passive = { PassiveId = id } } end
+        schedule(150, function() world.Boosts = world.Boosts + copies end)
+    end
+    local cases = 0
+    for _, case in ipairs({ { Name = "character", Stats = 250 }, { Name = "never", Stats = math.huge }, { Name = "item", Stats = math.huge, Kind = "Item" },
+        { Name = "doubled", Stats = 250, Force = true } }) do
+        cases = cases + 1
+        local current = reset()
+        local printed, boostsAtReady = {}, nil
+        world = { Passives = {}, Boosts = 0, StatsMs = case.Stats, Force = case.Force }
+        Ext.Utils = { GenerateGuid = dofile('lua-tests/fixtures/cast-request.lua').Guid, Print = function(line) printed[#printed + 1] = line end }
+        local actor = current:SpawnNear(ACTOR, { Template = TARGET, EntityKind = case.Kind })
+        assert(current:OwnsActor(actor))
+        current:PrepareActor(actor, { Passives = { "Tested" } }, function() boostsAtReady = world.Boosts end)
+        advance(5000)
+        assert(#errors == 0 and boostsAtReady ~= nil, "Spawned actor was not prepared: " .. case.Name)
+        assert(boostsAtReady > 0, "Actor was ready before BG3 published the passive's boosts: " .. case.Name)
+        if case.Name == "character" then
+            assert(world.AddedAt >= 250 and #world.Passives == 1 and boostsAtReady == 1, "Passive was granted before the stats initialized")
+            assert(#printed == 0)
+        elseif case.Name == "never" then assert(world.AddedAt == 3000, "The stats wait lost its bound")
+        elseif case.Name == "item" then assert(world.AddedAt == 0, "An item waited for character stats")
+        else assert(#printed == 1 and printed[1]:find("Tested has 2 instances", 1, true), "A doubled passive was not reported") end
+        close()
+    end
+    -- The saved host is not a CreateAt character: its grant keeps the direct path.
+    local current = reset()
+    world = { Passives = {}, Boosts = 0, StatsMs = math.huge, CreatedAt = 0 }
+    current:PrepareActor(ACTOR, { Passives = { "Tested" } }, function() cases = cases + 1 end)
+    assert(world.AddedAt == 0 and cases == 5, "A settled actor waited for the CreateAt barrier")
+    close()
+    Ext.Entity.Get, Osi.Exists, Osi.HasPassive, Osi.AddPassive = saved.Get, saved.Exists, saved.HasPassive, saved.AddPassive
+    print("BG3 spawned actor preparation: " .. cases .. " cases passed")
+end
 print("BG3 asynchronous runtime fixture tests passed")

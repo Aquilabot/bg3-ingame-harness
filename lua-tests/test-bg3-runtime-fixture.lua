@@ -12,6 +12,7 @@ local failAfterAdding = nil
 local failRemoving = nil
 
 Osi = {
+    GetHostCharacter = function() return ACTOR end, IsInForceTurnBasedMode = function() return 0 end,
     HasPassive = function(actor, passive)
         assert(actor == ACTOR)
         return passives[passive] and 1 or 0
@@ -86,8 +87,10 @@ Ext = {
     Require = function(modulePath)
         return dofile(LUA_ROOT .. modulePath)
     end,
-    Events = { SessionLoaded = { Subscribe = function() end } },
-    Utils = { Print = function() end }
+    Events = { SessionLoaded = { Subscribe = function() end }, StatsLoaded = { Subscribe = function() end },
+        SessionLoading = { Subscribe = function() end } },
+    Utils = { Print = function() end, GenerateGuid = dofile('lua-tests/fixtures/cast-request.lua').Guid },
+    Timer = { MonotonicTime = function() return 0 end }
 }
 dofile(LUA_ROOT .. "BootstrapServer.lua")
 local RuntimeFixture = Mods.BG3InGameHarness.RuntimeFixture
@@ -157,9 +160,10 @@ Osi.GetPosition = function(actor)
     return 10, 1, 20
 end
 Osi.FindValidPosition = function(x, y, z, radius, anchor, avoidDangerousSurfaces)
-    assert(x == 13 and y == 1 and z == 20 and radius == 4)
+    assert(y == 1 and math.abs((x - 10)^2 + (z - 20)^2 - 9) < 1e-9 and radius == 4, "A direction changed the requested distance")
     assert(anchor == ACTOR and avoidDangerousSurfaces == 1)
     if validPosition then
+        assert(x == 13 and z == 20, "The requested direction was not tried first")
         return 12, 1, 20
     end
     return nil
@@ -181,9 +185,14 @@ assert(fixture:SpawnNear(ACTOR, {
     Template = TEMPLATE, Offset = { 3, 0, 0 }, Radius = 4
 }) == TARGET)
 assert(fixture:OwnsActor(TARGET) and not fixture:OwnsActor(ACTOR))
+do
+    local owned = fixture:OwnedCharacters()
+    assert(#owned == 1 and owned[1] == TARGET, "The scope does not name the character it made")
+end
 assert(spawned[TARGET], "Spawn did not create a temporary actor")
 cleanup()
 assert(spawned[TARGET] == nil, "Cleanup did not request removal of its actor")
+assert(#fixture:OwnedCharacters() == 0, "A closed scope still names its characters")
 assert(not pcall(function()
     fixture:SpawnNear(ACTOR, { Template = TEMPLATE })
 end), "Closed fixture accepted a spawn")
@@ -247,9 +256,9 @@ do
     assert(not ok and queries == 3 and created == 0 and tostring(result):find("3 candidates", 1, true),
         "Exhausted candidate search created an actor or lost its bounded diagnostic")
     local options = searchOptions()
-    for i = 4, 8 do options.CandidateOffsets[i] = { 40, 0, 0 } end
+    for i = 4, 16 do options.CandidateOffsets[i] = { 40, 0, 0 } end
     ok, _, queries, created = searchSpawn(options, {})
-    assert(not ok and queries == 8 and created == 0, "Candidate search exceeded its eight-query budget")
+    assert(not ok and queries == 16 and created == 0, "Candidate search exceeded its budget of sixteen queries")
     ok, _, queries, created, anchors = searchSpawn(searchOptions(), { { 50, 1, 20 } }, nil, true)
     assert(not ok and queries == 0 and created == 0 and anchors == 0, "Expired search read positions or created an actor")
 end
@@ -258,12 +267,12 @@ for _, invalid in ipairs({ { 50 }, { 50, 1 }, { 0/0, 1, 20 }, { 50, "1", 20 }, {
     local ok, _, queries, created = searchSpawn(searchOptions(), { invalid, { 10, 1, 60 } })
     assert(not ok and queries == 1 and created == 0, "Invalid query output was hidden by a later successful candidate")
 end
-for _, malformed in ipairs({ "empty", "sparse", "spaced", "nine", "mixed", "bad-last", "extra-coordinate", "minimum", "false-minimum", "overflow" }) do
+for _, malformed in ipairs({ "empty", "sparse", "spaced", "seventeen", "mixed", "bad-last", "extra-coordinate", "minimum", "false-minimum", "overflow" }) do
     local options = searchOptions()
     if malformed == "empty" then options.CandidateOffsets = {}
     elseif malformed == "sparse" then options.CandidateOffsets[2] = nil
     elseif malformed == "spaced" then options.CandidateOffsets = { [1] = { 40, 0, 0 }, [3] = { 0, 0, 40 }, [5] = { -40, 0, 0 } }
-    elseif malformed == "nine" then for i = 4, 9 do options.CandidateOffsets[i] = { 40, 0, 0 } end
+    elseif malformed == "seventeen" then for i = 4, 17 do options.CandidateOffsets[i] = { 40, 0, 0 } end
     elseif malformed == "mixed" then options.Offset = { 40, 0, 0 }
     elseif malformed == "bad-last" then options.CandidateOffsets[3][3] = 0/0
     elseif malformed == "extra-coordinate" then options.CandidateOffsets[3].Other = 1
@@ -277,6 +286,101 @@ for _, found in ipairs({ false, true }) do
     local ok, _, queries, created = searchSpawn(searchOptions(), found and { { 50, 1, 20 } } or {},
         function(_, expire) expire() end)
     assert(not ok and queries == 1 and created == 0, "Expired candidate search continued or created an actor")
+end
+
+reset()
+-- A host beside a cliff may have no ground on one side of it. A single Offset keeps
+-- its distance and tries the other directions; the caller's own list does not grow.
+do
+    local ok, result, queries, created = searchSpawn({ Template = TEMPLATE, Offset = { 40, 0, 0 }, Radius = 4,
+        MinHorizontalDistance = 36 }, { [3] = { 10, 1, -20 } })
+    assert(ok and result == TARGET and queries == 3 and created == 1, "A single offset without ground did not try another direction")
+    ok, result, queries, created = searchSpawn({ Template = TEMPLATE, Offset = { 40, 0, 0 }, Radius = 4 }, {})
+    assert(not ok and queries == 8 and created == 0 and tostring(result):find("8 candidates", 1, true),
+        "Exhausted directions created an actor or lost their diagnostic")
+    ok, _, queries = searchSpawn({ Template = TEMPLATE, Offset = { 0, 2, 0 }, Radius = 4 }, {})
+    assert(not ok and queries == 1, "An offset without a direction was repeated")
+    for _, offset in ipairs({ { 0/0, 0, 0 }, { 40, 0 }, { 40, "0", 0 }, "far" }) do
+        local tried, malformed, asked, made = searchSpawn({ Template = TEMPLATE, Offset = offset, Radius = 4 }, { { 50, 1, 20 } })
+        assert(not tried and malformed and asked == 0 and made == 0, "A malformed single offset reached the world")
+    end
+end
+
+-- Dry skips a candidate whose ground tile is water; an unreadable tile counts as dry.
+do
+    local tiles = {}
+    Ext.Level = { GetTileDebugInfo = function(p) return tiles[p[1]] end }
+    local options = searchOptions(); options.Dry = true
+    tiles[50] = { GroundSurface = "Deepwater" }
+    local ok, _, queries, created = searchSpawn(options, { { 50, 1, 20 }, { 10, 1, 60 } })
+    assert(ok and queries == 2 and created == 1, "A dry spawn accepted deep water")
+    tiles[10] = { GroundSurface = "Water" }
+    ok, _, queries, created = searchSpawn(options, { { 50, 1, 20 }, { 10, 1, 60 }, { 10, 1, 60 } })
+    assert(not ok and queries == 3 and created == 0, "A dry spawn without dry ground created an actor")
+    ok, _, queries = searchSpawn(searchOptions(), { { 50, 1, 20 } })
+    assert(ok and queries == 1, "Water was rejected without being asked")
+    options.Dry = "yes"
+    ok, _, queries = searchSpawn(options, { { 50, 1, 20 } })
+    assert(not ok and queries == 0, "An invalid Dry option was accepted")
+    Ext.Level = nil
+end
+
+-- Companions: an anchor only stands where the rest of its formation finds ground. In a
+-- measured run the first anchor place was a dry spot with water on every side of it.
+do
+    local function formation(ground, change)
+        reset()
+        local queries, created = 0, nil
+        Osi.GetPosition = function() return 0, 0, 0 end
+        Ext.Level = { GetTileDebugInfo = function(p) return { GroundSurface = ground(p[1], p[3]) == "water" and "WaterDeep" or "None" } end }
+        Osi.FindValidPosition = function(x, y, z) queries = queries + 1; if ground(x, z) ~= "none" then return x, y, z end end
+        Osi.CreateAt = function(_, x, _, z) created = { x, z }; return TARGET end
+        local options = { Template = TEMPLATE, CandidateOffsets = { { 0, 0, -9 }, { 9, 0, 0 } }, Radius = 1, MinHorizontalDistance = 8, Dry = true,
+            Companions = { { CandidateOffsets = { { 2, 0, 0 }, { -2, 0, 0 } }, Radius = 0.6, MinHorizontalDistance = 1.5, Dry = true },
+                { CandidateOffsets = { { 2, 0, 0 }, { -2, 0, 0 } }, Radius = 0.6, MinHorizontalDistance = 1.5, Dry = true } } }
+        if change then change(options) end
+        local current = RuntimeFixture.Create(context)
+        local ok, why = pcall(current.SpawnNear, current, ACTOR, options)
+        cleanup()
+        Ext.Level = nil
+        return ok, tostring(why), created, queries
+    end
+    local function dry() return "dry" end
+    local function pond(x, z) return z < -8 and x ~= 0 and "water" or "dry" end
+    local ok, _, created = formation(dry)
+    assert(ok and created[2] == -9, "An open place was not used first")
+    ok, _, created = formation(pond)
+    assert(ok and created[1] == 9 and created[2] == 0, "The anchor landed where its companions have no dry ground")
+    ok, _, created = formation(pond, function(o) o.Companions = nil end)
+    assert(ok and created[2] == -9, "The double lost the dry spot between the water")
+    local why
+    ok, why, created = formation(function(x, z) return z < -8 and x ~= 0 and "none" or x > 10 and "water" or "dry" end)
+    assert(not ok and created == nil and why:find("no place for companion 1 around 0.00, 0.00, -9.00", 1, true)
+        and why:find("no place for companion 2 around 9.00, 0.00, 0.00", 1, true) and why:find("already holds another actor", 1, true),
+        "Two companions shared one place, or the reason was lost: " .. why)
+    -- A companion of a companion is planned around the place the first one takes.
+    local function nested(o) o.Companions[2] = nil; o.Companions[1].Companions = { { CandidateOffsets = { { 0, 0, 3 } }, Radius = 0.6, Dry = true } } end
+    ok, _, created = formation(function(x, z) return x == 2 and z == -6 and "water" or x == -2 and z == -6 and "none" or "dry" end, nested)
+    assert(ok and created[1] == 9, "A nested companion without ground was ignored")
+    -- Companions that depend on the place are asked for each candidate.
+    local asked = {}
+    ok, _, created = formation(pond, function(o) o.Companions = function(x, y, z)
+        asked[#asked + 1] = { x, y, z }
+        return { { CandidateOffsets = { { 2, 0, 0 } }, Radius = 0.6, Dry = true } }
+    end end)
+    assert(ok and created[1] == 9 and #asked == 2 and asked[1][3] == -9 and asked[2][1] == 9, "Companions of a place were not planned around it")
+    ok = formation(dry, function(o) o.Companions = function() return { { Radius = 0 } } end end)
+    assert(not ok, "Invalid companions of a place were accepted")
+    for name, change in pairs({
+        ["no table"] = function(o) o.Companions = 3 end, ["bad radius"] = function(o) o.Companions[2].Radius = 0 end,
+        ["sparse"] = function(o) o.Companions[4] = o.Companions[1] end, ["not dry"] = function(o) o.Companions[1].Dry = 1 end,
+        ["both offsets"] = function(o) o.Companions[1].Offset = { 1, 0, 0 } end,
+        ["too deep"] = function(o) nested(o); nested(o.Companions[1]) end,
+        ["nine"] = function(o) for index = 3, 9 do o.Companions[index] = o.Companions[1] end end,
+    }) do
+        local passed, _, made, asked = formation(dry, change)
+        assert(not passed and made == nil and asked == 0, "Invalid companions reached the world: " .. name)
+    end
 end
 
 reset()
@@ -324,14 +428,16 @@ local function positional(variant)
         Source = TARGET, ProgressionSource = TEMPLATE, SpellCastSource = ACTOR }
     local caster = { SpellBook = { Spells = { { Id = id } } } }
     local definition = { SpellType = "Zone", Shape = "Cone", Range = 4.5 }
-    local point = { 14, 1, 20 }
-    Ext.Entity = { Get = function(actor) assert(actor == ACTOR); return caster end }
+    local point, victim = { 14, 1, 20 }, {}
+    Ext.Entity = { Get = function(actor)
+        if actor == TARGET then return variant == "aimed" and victim or nil end
+        assert(actor == ACTOR); return caster
+    end }
     Ext.Types = { Serialize = function(value) local result = {}; for key, child in pairs(value) do result[key] = child end; return result end }
     Ext.Stats = { Get = function() if variant == "expired-read" then deadline = nil end; return definition end }
-    Ext.System = { ServerCastRequest = { NetworkStartRequests = setmetatable({}, { __newindex = function()
-        error("Positional cast must use the public native entry point")
-    end }) } }
-    Osi.UseSpellAtPosition = function(...) requests[#requests + 1] = { ... } end
+    -- Osi.UseSpellAtPosition casts a zone without its saves and its costs.
+    Ext.System = { ServerCastRequest = { NetworkStartRequests = requests } }
+    Osi.UseSpellAtPosition = function() error("A zone must be a client request") end
     Osi.GetPosition = function() return 10, 1, 20 end
     if variant == "expired" then deadline = nil
     elseif variant == "busy" then caster.SpellCastIsCasting = {}
@@ -362,20 +468,22 @@ local function positional(variant)
     end
     local current = RuntimeFixture.Create(context)
     if variant == "closed" then cleanup() end
-    local ok = pcall(function() current:CastSpellAtPosition(ACTOR,"Zone_Test",point); sent = true end)
-    if variant == "pass" or variant == "square" then
+    local ok = pcall(function() current:CastSpellAtPosition(ACTOR,"Zone_Test",point,(variant == "aimed" or variant == "lost-aim") and TARGET or nil); sent = true end)
+    if variant == "pass" or variant == "square" or variant == "aimed" then
         assert(ok and sent and #requests == 1, "Positional request not dispatched synchronously")
         local request = requests[1]
-        assert(#request == 6 and request[1] == ACTOR and request[2] == "Zone_Test" and request[6] == 1)
-        assert(request[3] == 14 and request[4] == 1 and request[5] == 20)
+        local target = request.Targets[1]
+        assert(request.Caster == caster and request.Spell.Prototype == "Zone_Test" and request.CastOptions[1] == "FromClient")
+        assert(#request.Targets == 1 and target.TargetingType == "Zone" and target.Target == (variant == "aimed" and victim or nil))
+        assert(target.Position[1] == 14 and target.Position[2] == 1 and target.Position[3] == 20)
         assert(id.Source == TARGET and id.ProgressionSource == TEMPLATE and id.SpellCastSource == ACTOR,
             "Grant inspection mutated the actual SpellId")
         point[1] = 999
-        assert(request[3] == 14, "Public native invocation retained mutable coordinates")
+        assert(target.Position[1] == 14, "The request retained mutable coordinates")
     else assert(not ok and not sent and #requests == 0, "Unsafe positional request: " .. variant) end
     if variant ~= "closed" then cleanup() end
 end
-for _, variant in ipairs({ "pass", "expired", "expired-read", "busy", "missing-book", "missing-spell", "ambiguous", "partial-id",
+for _, variant in ipairs({ "pass", "aimed", "lost-aim", "expired", "expired-read", "busy", "missing-book", "missing-spell", "ambiguous", "partial-id",
     "other-type", "other-shape", "zero-direction", "overflow-direction", "missing-coordinate", "extra-coordinate", "mixed-coordinate",
     "string-coordinate", "nan-coordinate", "infinite-coordinate", "float-overflow", "vertical-range", "range-unreadable",
     "origin-float-overflow", "origin-unreadable", "origin-error", "spellbook-limit", "closed", "square", "square-zero-base", "square-missing-base" }) do
@@ -414,6 +522,9 @@ local function groundPosition(variant)
     elseif variant == "missing-context" then ground.PropertyContext = nil
     elseif variant == "nonboolean-ground" then ground.PropertyContext.GROUND = "GROUND"
     elseif variant == "wrong-type" then definition.SpellType = "Projectile"
+    elseif variant == "order" or variant == "order-unpaid" then
+        definition.SpellProperties, definition.SpellFlags = nil, { "CannotTargetCharacter", "CannotTargetItems" }
+    elseif variant == "order-creature" then definition.SpellProperties, definition.SpellFlags = nil, { "CannotTargetItems" }
     elseif variant == "out-of-range" then point[1] = 37.01
     elseif variant == "vertical-range" then point = { 10, 28.01, 20 }
     elseif variant == "no-radius" then definition.TargetRadius = nil; definition.Range = 100
@@ -435,23 +546,113 @@ local function groundPosition(variant)
         functors[65] = ground
         definition.SpellProperties = { { Functors = functors } }
     end
+    -- A Paid cast is a client request: BG3 charges it, unlike the Osiris call.
+    local paid = {}
+    local pays = variant == "paid" or variant == "order" or variant == "order-creature"
+    if pays then Ext.System.ServerCastRequest.NetworkStartRequests = paid end
     local current = RuntimeFixture.Create(context)
     if variant == "closed" then cleanup() end
-    local ok, err = pcall(function() current:CastSpellAtPosition(ACTOR, spell, point) end)
-    if variant == "pass" or variant == "same-position" then
+    local ok, err = pcall(function()
+        current:CastSpellAtPosition(ACTOR, spell, point, nil, pays and { Paid = true } or nil)
+    end)
+    -- An order to a place has no GROUND functor and only goes as a client request.
+    if variant == "paid" or variant == "order" then
+        assert(ok and #requests == 0 and #paid == 1, "Paid ground request not dispatched: " .. tostring(err))
+        local request = paid[1]
+        assert(request.Caster == caster and request.Spell.Prototype == spell and request.Spell.Source == TARGET
+            and #request.CastOptions == 1 and request.CastOptions[1] == "FromClient" and #request.Targets == 1
+            and request.Targets[1].TargetingType == "Target", "Paid ground request is not a client request")
+        for axis = 1, 3 do assert(request.Targets[1].Position[axis] == point[axis], "Paid ground position") end
+    elseif variant == "pass" or variant == "same-position" then
         assert(ok and #requests == 1, "Ground request not dispatched: " .. tostring(err))
         local request = requests[1]
         assert(#request == 6 and request[1] == ACTOR and request[2] == spell and request[6] == 1)
         assert(request[3] == point[1] and request[4] == point[2] and request[5] == point[3])
         assert(id.Source == TARGET and id.ProgressionSource == TEMPLATE, "Ground grant provenance changed")
-    else assert(not ok and #requests == 0, "Unsafe ground request: " .. variant) end
+    else assert(not ok and #requests == 0 and #paid == 0, "Unsafe ground request: " .. variant) end
     if variant ~= "closed" then cleanup() end
 end
-for _, variant in ipairs({ "pass", "same-position", "external-spell", "no-properties", "no-ground", "missing-context",
+for _, variant in ipairs({ "pass", "paid", "order", "order-unpaid", "order-creature", "same-position", "external-spell", "no-properties", "no-ground", "missing-context",
     "nonboolean-ground", "wrong-type", "out-of-range", "vertical-range", "no-radius", "nonfinite-radius", "zero-radius",
     "missing-coordinate", "ambiguous", "partial-id", "missing-spell", "busy", "expired", "expired-read", "groups-limit",
     "functors-limit", "closed" }) do groundPosition(variant) end
 print("BG3 ground positional fixture: " .. groundCases .. " cases passed")
+
+-- A jump or flight Projectile goes as one FromClient request with a position
+-- target, so BG3 charges Movement (CastSpellAtPosition refuses it).
+local flightCases = 0
+local function flightPosition(variant)
+    flightCases = flightCases + 1
+    reset()
+    local deadline, queued, osiris = 10000, {}, 0
+    context.GetDeadlineEpochMs = function() return deadline end
+    local spell = "Projectile_Fly_Spell"
+    local id = { Prototype = spell, OriginatorPrototype = spell, SourceType = "Boost",
+        Source = TARGET, ProgressionSource = TEMPLATE }
+    local caster = { SpellBook = { Spells = { { Id = id } } } }
+    local definition = { SpellType = "Projectile", TargetRadius = 18,
+        SpellFlags = { "IsJump", "HasHighGroundRangeExtension", "CannotTargetCharacter", "CannotTargetItems" } }
+    local point = { 13, 1, 20 }
+    Ext.Entity = { Get = function(actor) assert(actor == ACTOR); return caster end }
+    Ext.Types = { Serialize = function(value) local result = {}; for k, v in pairs(value) do result[k] = v end; return result end }
+    Ext.Stats = { Get = function() if variant == "expired-read" then deadline = nil end; return definition end }
+    Ext.System = { ServerCastRequest = { NetworkStartRequests = queued } }
+    Osi.UseSpellAtPosition = function() osiris = osiris + 1 end
+    Osi.GetPosition = function() return 10, 1, 20 end
+    if variant == "string-flags" then definition.SpellFlags = "IsJump;CannotTargetCharacter;Stealth"
+    elseif variant == "not-jump" then definition.SpellFlags = { "CannotTargetCharacter" }
+    elseif variant == "targets-characters" then definition.SpellFlags = { "IsJump" }
+    elseif variant == "no-flags" then definition.SpellFlags = nil
+    elseif variant == "flags-limit" then
+        local flags = {}; for i = 1, 64 do flags[i] = "Other" end; flags[65] = "IsJump"; flags[66] = "CannotTargetCharacter"
+        definition.SpellFlags = flags
+    elseif variant == "wrong-type" then definition.SpellType = "Target"
+    elseif variant == "out-of-range" then point = { 28.01, 1, 20 }
+    elseif variant == "vertical-range" then point = { 11, 19.1, 20 }
+    elseif variant == "same-position" then point = { 10, 3, 20 }
+    elseif variant == "no-radius" then definition.TargetRadius = nil
+    elseif variant == "missing-coordinate" then point[2] = nil
+    elseif variant == "nan-coordinate" then point[2] = 0/0
+    elseif variant == "ambiguous" then caster.SpellBook.Spells[2] = { Id = id }
+    elseif variant == "partial-id" then id.Source = nil
+    elseif variant == "missing-spell" then caster.SpellBook.Spells = {}
+    elseif variant == "busy" then caster.SpellCastIsCasting = {}
+    elseif variant == "expired" then deadline = nil
+    end
+    local current = RuntimeFixture.Create(context)
+    if variant == "closed" then cleanup() end
+    local ok, err = pcall(function() current:CastFlightAtPosition(ACTOR, spell, point) end)
+    if variant == "pass" or variant == "string-flags" then
+        assert(ok and #queued == 1 and osiris == 0, "Flight request not queued: " .. tostring(err))
+        local request = queued[1]
+        assert(request.Caster == caster and #request.CastOptions == 1 and request.CastOptions[1] == "FromClient")
+        assert(request.Spell.Prototype == spell and request.Spell.Source == TARGET and request.Spell.ProgressionSource == TEMPLATE)
+        assert(#request.Targets == 1 and request.Targets[1].TargetingType == "Projectile" and request.Targets[1].Target == nil)
+        local p = request.Targets[1].Position
+        assert(p[1] == 13 and p[2] == 1 and p[3] == 20)
+        point[1] = 999
+        assert(p[1] == 13, "Flight request retained mutable coordinates")
+    else assert(not ok and #queued == 0 and osiris == 0, "Unsafe flight request: " .. variant) end
+    if variant ~= "closed" then cleanup() end
+end
+for _, variant in ipairs({ "pass", "string-flags", "not-jump", "targets-characters", "no-flags", "flags-limit", "wrong-type",
+    "out-of-range", "vertical-range", "same-position", "no-radius", "missing-coordinate", "nan-coordinate", "ambiguous",
+    "partial-id", "missing-spell", "busy", "expired", "expired-read", "closed" }) do flightPosition(variant) end
+-- The general positional cast keeps refusing a Projectile.
+reset()
+do
+    local queuedByOsiris = 0
+    context.GetDeadlineEpochMs = function() return 10000 end
+    Ext.Entity = { Get = function() return { SpellBook = { Spells = {} } } end }
+    Ext.Stats = { Get = function() return { SpellType = "Projectile", TargetRadius = 18, SpellFlags = { "IsJump", "CannotTargetCharacter" } } end }
+    Osi.UseSpellAtPosition = function() queuedByOsiris = queuedByOsiris + 1 end
+    Osi.GetPosition = function() return 10, 1, 20 end
+    local current = RuntimeFixture.Create(context)
+    local ok, err = pcall(function() current:CastSpellAtPosition(ACTOR, "Projectile_Fly_Spell", { 13, 1, 20 }) end)
+    assert(not ok and queuedByOsiris == 0 and tostring(err):find("only supports Zone cones", 1, true), tostring(err))
+    cleanup(); flightCases = flightCases + 1
+end
+print("BG3 flight positional fixture: " .. flightCases .. " cases passed")
 
 local zoneCases = 0
 local function zoneAtActor(variant)
@@ -540,6 +741,142 @@ for _,variant in ipairs({"pass","unowned","self","expired","expired-read","close
     "ambiguous","partial-id","missing-book","missing-grant","target-method","targets-method","invalid-hook",
     "queue-length-error","queue-index-invalid","append-then-error"}) do zoneAtActor(variant) end
 print("BG3 client cone fixture: "..zoneCases.." cases passed")
+
+-- A Wizard holds Target_MageArmor as an unprepared class spell before the
+-- scenario's UnlockSpell boost adds a second, castable entry. BG3 answers
+-- CantCast to a request that names the first one.
+local grantCases = 0
+local function duplicateGrant(variant)
+    grantCases = grantCases + 1; reset()
+    local requests, printed = {}, {}
+    local class = { Id = { Prototype = "Target_Test", OriginatorPrototype = "Target_Test", SourceType = "Learned",
+        Source = "a865965f-501b-46e9-9eaa-7748e8c04d09", ProgressionSource = TEMPLATE }, PrepareType = "RequiresPreparation" }
+    local boost = { Id = { Prototype = "Target_Test", OriginatorPrototype = "Target_Test", SourceType = "Boost",
+        Source = TARGET, ProgressionSource = TEMPLATE }, PrepareType = "AlwaysPrepared" }
+    local caster = { SpellBook = { Spells = { class, boost } }, SpellBookPrepares = { PreparedSpells = {} } }
+    local options
+    if variant == "single" then caster.SpellBook.Spells = { class }
+    elseif variant == "prepared-class" then
+        caster.SpellBookPrepares.PreparedSpells = { { OriginatorPrototype = "Target_Test", SourceType = "Learned",
+            Source = class.Id.Source, ProgressionSource = TEMPLATE } }
+    elseif variant == "numeric-prepare" then class.PrepareType = 1; boost.PrepareType = 0
+    elseif variant == "named-boost" or variant == "prepared-named" then
+        options = { SourceType = "Boost" }
+        if variant == "prepared-named" then caster.SpellBookPrepares.PreparedSpells = { { OriginatorPrototype = "Target_Test",
+            SourceType = "Learned", Source = class.Id.Source, ProgressionSource = TEMPLATE } } end
+    elseif variant == "named-absent" then options = { SourceType = "Boost" }; caster.SpellBook.Spells = { class }
+    elseif variant == "bad-options" then options = { Ability = "Intelligence" }
+    elseif variant == "bad-identity" then options = { Identified = "yes" }
+    elseif variant == "null-guid" then options = { Identified = false }
+    end
+    Ext.Utils.GenerateGuid = function() return "cast-guid" end
+    Ext.Entity = { Get = function(actor) if actor == ACTOR then return caster end; return { Health = { Hp = 10 } } end }
+    Ext.Types = { Serialize = function(value) local result = {}; for key, child in pairs(value) do result[key] = child end; return result end }
+    Ext.Stats = { Get = function() return { SpellType = "Target" } end }
+    Ext.System = { ServerCastRequest = { NetworkStartRequests = requests } }
+    Ext.Utils.Print = function(line) printed[#printed + 1] = line end
+    local current = RuntimeFixture.Create(context)
+    local ok, err = pcall(function() current:CastSpell(ACTOR, "Target_Test", TARGET, options) end)
+    Ext.Utils.Print = function() end
+    if variant == "named-absent" or variant == "bad-options" or variant == "bad-identity" then
+        assert(not ok and #requests == 0, "Invalid grant selection dispatched: " .. variant)
+    else
+        assert(ok and #requests == 1, "Grant request not dispatched: " .. variant .. " " .. tostring(err))
+        assert(requests[1].RequestGuid == (variant ~= "null-guid" and "cast-guid" or nil),
+            "Every cast carries a GUID of its own unless the scenario asks for the null one: " .. variant)
+        local sent = requests[1].Spell.SourceType
+        if variant == "single" or variant == "prepared-class" then
+            assert(sent == "Learned", "The first entry must stay the request when it is the only one or castability is shared: " .. variant)
+        else
+            assert(sent == "Boost", "The castable grant was not sent: " .. variant)
+        end
+        if variant == "single" then
+            assert(#printed == 1 and printed[1]:find("one SpellBook entry that is not ready", 1, true) and printed[1]:find("PrepareType=RequiresPreparation", 1, true),
+                "The only entry is not prepared and nothing says so")
+        elseif variant == "named-boost" or variant == "prepared-named" then
+            assert(#printed == 0, "A single selected entry must not log duplicates: " .. variant)
+        else assert(#printed == 1 and printed[1]:find("2 SpellBook entries", 1, true), "Duplicate entries were not logged") end
+    end
+    cleanup()
+end
+for _, variant in ipairs({ "unprepared-class", "numeric-prepare", "single", "prepared-class", "named-boost",
+    "prepared-named", "named-absent", "bad-options", "bad-identity", "null-guid" }) do duplicateGrant(variant) end
+print("BG3 duplicate grant fixture: " .. grantCases .. " cases passed")
+
+-- BG3 lists a spell that a boost unlocks before it takes a request for it, and answers
+-- CantCast to one sent in the poll that saw it appear. The double refuses a request
+-- under 500 ms, the time that a scenario had to wait. A spell that was there before is asked for at once.
+do
+    local function unlock(listedAt, busyUntil, boost, own)
+        reset()
+        local requests, now, sentAt = {}, 0, nil
+        local caster = { SpellBook = { Spells = {} } }
+        local id = { Prototype = "Target_Test", OriginatorPrototype = "Target_Test", SourceType = "Boost", Source = TARGET, ProgressionSource = TEMPLATE }
+        Ext.Utils.GenerateGuid = function() return "cast-guid" end
+        Ext.Entity = { Get = function(actor)
+            if actor ~= ACTOR then return { Health = { Hp = 10 } } end
+            caster.SpellBook.Spells = now >= listedAt and { { Id = id } } or {}
+            caster.SpellCastIsCasting = now < busyUntil and {} or nil
+            return caster
+        end }
+        Ext.Types = { Serialize = function(value) local result = {}; for key, child in pairs(value) do result[key] = child end; return result end }
+        Ext.Stats = { Get = function() return { SpellType = "Target" } end }
+        Ext.System = { ServerCastRequest = { NetworkStartRequests = setmetatable({}, { __newindex = function(_, _, request) requests[#requests + 1] = request; sentAt = now end }) } }
+        local queue, timer = {}, Ext.Timer
+        Ext.Timer = { MonotonicTime = function() return now end, WaitForRealtime = function(delay, callback) queue[#queue + 1] = { now + delay, callback }; return #queue end, Cancel = function() end }
+        local current = RuntimeFixture.Create(context)
+        local combat, player, add, remove = Osi.IsInCombat, Osi.IsPlayer, Osi.AddBoosts, Osi.RemoveBoosts
+        boost = boost or {}
+        Osi.IsInCombat = function() return boost.Combat and 1 or 0 end
+        Osi.IsPlayer = function() return boost.Npc and 0 or 1 end
+        Osi.AddBoosts, Osi.RemoveBoosts = function() end, function() end
+        if boost.On then
+            now = 1000
+            current:Boost(boost.On, "AC(4)", "EX_FIXTURE_TEST", boost.On)
+            now = now + (boost.Later or 0)
+        end
+        if own then
+            current:WhenSettled(ACTOR, "Target_Test", function() RuntimeFixture.SendCastRequest({}) end, { TARGET })
+        else current:CastSpell(ACTOR, "Target_Test", TARGET) end
+        for index = 1, 60 do
+            local row = queue[index]
+            if row == nil then break end
+            now = row[1]; row[2]()
+        end
+        assert(#requests == 1, "One request for a spell listed at " .. listedAt)
+        cleanup()
+        Osi.IsInCombat, Osi.IsPlayer, Osi.AddBoosts, Osi.RemoveBoosts = combat, player, add, remove
+        Ext.Timer = timer
+        return sentAt
+    end
+    assert(unlock(0, 0) == 0, "A spell that the caster already knew waits for nothing")
+    assert(unlock(0, 400) == 400, "A known spell of a busy caster goes out once the caster is idle")
+    local sent = unlock(300, 0)
+    assert(sent - 300 >= 500 and sent <= 1000, "A just unlocked spell was asked for after " .. sent - 300 .. " ms")
+    assert(unlock(300, 2000) == 2000, "The unlock settles while the caster is busy")
+    print("BG3 just unlocked spell fixture: 4 cases passed")
+
+    -- With an AC boost on the caster in the poll before the request, BG3
+    -- answers CantCast for a spell that the caster had known for a second.
+    local after = unlock(0, 0, { On = ACTOR }) - 1000
+    assert(after >= 500 and after <= 1000, "A boosted caster was asked for a known spell after " .. after .. " ms")
+    assert(unlock(0, 0, { On = ACTOR, Combat = true }) - 1000 >= 500, "A boosted player in combat waits too")
+    assert(unlock(0, 0, { On = ACTOR, Later = 400 }) - 1000 >= 500, "The wait counts from the boost, not from the request")
+    assert(unlock(0, 0, { On = ACTOR, Later = 700 }) == 1700, "A boost already settled waits for nothing")
+    -- The boost of the target pins its save or its Armor Class, and shows 300 to 500 ms later.
+    assert(unlock(0, 0, { On = TARGET }) - 1000 >= 500, "A cast rolled against a target before its boost was published")
+    assert(unlock(0, 0, { On = TARGET, Combat = true, Npc = true }) == 1000, "The boost of a target cost an NPC its free turn")
+    assert(unlock(0, 0, { On = TARGET, Later = 700 }) == 1700, "A boost of the target already settled waits for nothing")
+    assert(unlock(0, 0, { On = ACTOR, Combat = true, Npc = true }) == 1000, "The free turn of an NPC in combat is too short to wait")
+
+    -- The same holds for a request that a scenario builds itself.
+    assert(unlock(0, 0, nil, true) == 0, "An own request waited for nothing")
+    for _, actor in ipairs({ ACTOR, TARGET }) do
+        assert(unlock(0, 0, { On = actor }, true) - 1000 >= 500, "An own request left before the boosts were published")
+    end
+    assert(unlock(0, 0, { On = ACTOR, Combat = true, Npc = true }, true) == 1000, "An own request cost an NPC its free turn")
+end
+print("BG3 just boosted caster fixture: 12 cases passed")
 
 local itemCleanupCases = 0
 for _, variant in ipairs({ "owned-item", "consumed-item", "character", "ambiguous", "unknown",
