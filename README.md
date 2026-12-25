@@ -240,9 +240,16 @@ The context passed to `Run` offers:
 - BG3 answers `CantCast` to a spell that was just unlocked, or to a caster that just got a boost. The fixture delays the request until about 600 ms after the change. For a spell that a passive brings, it can only do so when `PrepareActor` names both: `{ Passives = { "MyMod_Feat" }, InheritedSpells = { MyMod_Feat = { "Shout_MyMod_Pulse" } } }`. For a request you build yourself, use `WhenSettled(actor, spell, send, targets)` and `RuntimeFixture.SendCastRequest(request)`.
 - `{ SourceType = "Boost" }` picks one grant when the caster has the spell more than once. `CastSpellTargets(actor, spell, targets, { Repeated = true })` accepts the same target several times.
 - `CastSpellAtPosition(actor, spell, position, aim, { Paid = true })` sends a ground spell as a client request, so BG3 charges its costs. `CastFlightAtPosition(actor, spell, position)` does the same for a jump or flight.
+- BG3 refuses a jump or a flight as `InvalidTarget` when a creature or an item shuts a tile under its landing, and `Osi.FindValidPosition` gives such points. Ask `Mods.BG3InGameHarness.LandingTile.Shut({ x, y, z })` before the cast: an empty list means free, otherwise it names what shuts it, and `nil` means that BG3 gave no answer. `LandingTile.Height(x, y, z)` is the floor nearest to `y`. See [Where a jump may land](#where-a-jump-may-land).
 - `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.
 - While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the last three reasons, even behind a long value; one that passes is left alone. The log stops after 40 refusals and the reasons do not. The words of the reason, such as `InvalidTarget` or `CantCast`, are those of BG3 4.1.1.7854485 (Steam build 27290467) through Script Extender 33.0.0.0.
 - Cleanup waits until BG3 finished building every spawned character. Deleting one earlier closes the game.
+
+##### Where a jump may land
+
+The rule is read in the executable of BG3 4.1.1.7854485 (Steam build 27290467): every 0.5 m tile that the square of 0.249 m around the landing touches has to be free, and a creature shuts every tile that the square of 0.499 m around it touches. `LandingTile.CLEAR` (1.25 m along x or along z) follows from those numbers.
+
+In the game, with Script Extender 33.0.0.0, four runs that aimed about 1.1 m from a creature on a diagonal were refused with `InvalidTarget`. Two of them also aimed 0.24 m above the floor, so only the other two speak for the tile alone. One run that aimed about 1.39 m away, where `Shut` gave an empty list, was accepted. A teleport with `CanStand` does not follow this rule: BG3 accepted one onto a tile that `Shut` would refuse, in the one run that tried it.
 
 #### Reactions
 
