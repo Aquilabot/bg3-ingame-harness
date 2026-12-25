@@ -622,6 +622,8 @@ What the game does with several orders for one creature in one tick, read 100 ms
 
 So give things to somebody with `ToInventory` in a rush and leave `Drop` to the queue. A summon that was killed at once was gone 143 ms after the order, and its worn sword and both things in its bag had already moved at the reading after 100 ms. With only one order for each item the worn sword was lost. Four scenarios of the private project passed with it.
 
+One item takes one order in a tick: two runs created an item, sent it to one creature and then to another in the same tick, and 8 s later the second had not got it. Wait until somebody carries the item, then send it on.
+
 #### Who answered a message box?
 
 BG3 sends a box to the player of the character and does not say afterwards who was asked: the event that closes it names the character that this player controls at that moment. A rule that asks a fallen companion hears the name of the selected hero. `MessageBoxAnswers` opens the boxes, remembers who was asked and gives the answer back to that character:
@@ -635,6 +637,8 @@ boxes:Ask("YesNo", companion, "Spend the charge?")
 ```
 
 The kinds are `"YesNo"`, `"Choice"` (with the texts of both buttons as last arguments of `Ask`) and `"Ok"`. The file needs no other module of the harness.
+
+Let the second button be the one that costs nothing, because Escape presses it: `No`, or the second text of a choice. A box with one button stays on the screen. This is deduced and no key was pressed: one run read that the first button has the input `UIAccept` and the second `UICancel`, the interface file of the box has no other way to close it, and the input settings of the game put cancel on Escape.
 
 Measured in the game: with a companion that nobody controlled, the event named the controlled hero, and this module returned Yes and No to the companion. Only read in the executable: BG3 opens the box without looking at whether the character is down or controlled, and it drops a second box with the same text for the same player while the first one stands. For that reason two characters with the same question are asked one after the other here. The offline tests cover this case and the game has not run it.
 
