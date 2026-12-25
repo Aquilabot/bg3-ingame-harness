@@ -211,4 +211,22 @@ describe("native pointer helper transport", () => {
     expect(helper.kill).toHaveBeenCalledWith("SIGTERM");
     expect(helper.writes).toHaveLength(1);
   });
+
+  it("gives the helper its own earlier deadline and quotes its last stage when no answer comes", async () => {
+    const { helper, driver } = start();
+    const outcome = driver.move(request()).catch((error: unknown) => error);
+    expect(JSON.parse(helper.writes[0]!)).toMatchObject({ deadlineEpochMs: 1_007_500 });
+    helper.stderr.write("example-target hover: frame 1, 0 ms\nexample-target hover: frame 6, 6900 ms\n");
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(String(await outcome)).toContain("no answer to example-target hover in 8000 ms; "
+      + "last stage: example-target hover: frame 6, 6900 ms");
+  });
+
+  it("never gives the helper a deadline after the expiry of its request", async () => {
+    const { helper, driver } = start();
+    const outcome = driver.move({ ...request(), expiresAtEpochMs: Date.now() + 3000 }).catch((error: unknown) => error);
+    expect(JSON.parse(helper.writes[0]!)).toMatchObject({ deadlineEpochMs: 1_002_500 });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(String(await outcome)).toContain("in 3000 ms");
+  });
 });

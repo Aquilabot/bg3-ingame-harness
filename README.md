@@ -369,6 +369,10 @@ The backend needs `python`, `python-evdev`, Pillow, `tesseract` with English dat
 python pointer/bg3-pointer.py --check
 ```
 
+The backend reads a box of 480x280 pixels around the `projection` that the request brings, in up to five renderings, and the whole window every third frame or when there is no projection. The label has to be exact, unique and read with a confidence of 70 or more. A banner of the game may cover it for a few seconds, so the backend goes on reading until 2 s before the 8 s limit of the runner. If the label is never read, the error says how many frames there were and the nearest readings, and `pointer/*hover-unread.png` keeps the last window. If the backend does not answer at all, the error quotes the last stage it reported.
+
+This was measured on the screenshots that two failed runs left (BG3 4.1.1.7854485 with Script Extender 33.0.0.0, 2560x1440), not in a new run. The 14 that show the label are read inside the box: 13 in 0.2 to 0.4 s and one in about 1 s. Reading the whole window took 1 to 2 s for each and missed most of them. Those screenshots carry the label prefix of the private project, which has the same length as the one used here.
+
 The client side that asks for pointer input (`RuntimeUI.ReportSpellPointer`) has no caller in this repository yet; your scenario or extension provides it.
 
 ## Safety guarantees

@@ -172,7 +172,8 @@ class AuthorizationTests(unittest.TestCase):
             "entries": [{"uuid": TARGET_ID, "objectType": "ls.Character"}],
         }
         self.message = {"id": "pointer-1", "action": "hover", "pid": 42, "startTimeTicks": "98765",
-                        "saveId": SAVE_ID, "runDirectory": str(self.directory), "request": self.request}
+                        "saveId": SAVE_ID, "runDirectory": str(self.directory),
+                        "deadlineEpochMs": NOW + 7500, "request": self.request}
         self.arm = {"schemaVersion": 2, "runId": RUN_ID, "scenarioId": self.request["scenarioId"],
                     "mode": "runtime", "savePolicy": "never", "saveId": SAVE_ID,
                     "createdAtEpochMs": NOW - 10000, "expiresAtEpochMs": NOW + 100000,
@@ -263,9 +264,9 @@ class AuthorizationTests(unittest.TestCase):
         self.bridge.window = pointer.validate_window(state["activewindow"], state["monitors"], 42, [800, 600])
         self.bridge.last_owned_cursor = state["cursorpos"].copy()
         encoded = io.BytesIO()
-        Image.new("RGB", (800, 600)).save(encoded, format="PNG")
+        Image.new("RGB", (800, 600)).save(encoded, format="PPM")
         def run(arguments, **_options):
-            return Mock(stdout=encoded.getvalue() if arguments[0] == "grim" else TSV_HEADER + word())
+            return Mock(stdout=encoded.getvalue() if arguments[0] == "grim" else (TSV_HEADER + word()).encode())
         with patch.object(pointer, "validate_process"), patch.object(pointer.subprocess, "run", side_effect=run):
             _, first = self.bridge.capture_label(self.message)
             self.request.update(sequence=2, stepId="marked-step", castGuid="33333333-3333-3333-3333-333333333333")
@@ -471,19 +472,19 @@ class AuthorizationTests(unittest.TestCase):
         self.bridge.window = pointer.validate_window(state["activewindow"], state["monitors"], 42, [800, 600])
         self.bridge.last_owned_cursor = state["cursorpos"].copy()
         encoded = io.BytesIO()
-        Image.new("RGB", (800, 600)).save(encoded, format="PNG")
+        Image.new("RGB", (800, 600)).save(encoded, format="PPM")
         commands = []
 
         def run(arguments, **options):
             commands.append(arguments)
             if arguments[0] == "grim":
                 return Mock(stdout=encoded.getvalue())
-            return Mock(stdout=TSV_HEADER + word())
+            return Mock(stdout=(TSV_HEADER + word()).encode())
 
         with patch.object(pointer, "validate_process"), patch.object(pointer.subprocess, "run", side_effect=run):
             destination, evidence = self.bridge.capture_label(self.message)
         self.assertEqual(destination, {"x": 320 + 140 + 37, "y": 40 + 80 + 7})
-        self.assertEqual(commands[0], ["grim", "-s", "1", "-g", "320,40 800x600", "-t", "png", "-"])
+        self.assertEqual(commands[0], ["grim", "-s", "1", "-g", "320,40 800x600", "-t", "ppm", "-"])
         self.assertEqual(evidence["capture"], "pointer/hover-00.png")
         self.assertTrue((self.directory / evidence["capture"]).is_file())
         self.assertTrue((self.directory / evidence["tsv"]).is_file())
@@ -495,13 +496,101 @@ class AuthorizationTests(unittest.TestCase):
         self.bridge.window = pointer.validate_window(state["activewindow"], state["monitors"], 42, [800, 600])
         self.bridge.last_owned_cursor = state["cursorpos"].copy()
         encoded = io.BytesIO()
-        Image.new("RGB", (800, 600)).save(encoded, format="PNG")
-        outputs = [Mock(stdout=encoded.getvalue()), Mock(stdout=TSV_HEADER + word() + word(x=300))]
+        Image.new("RGB", (800, 600)).save(encoded, format="PPM")
+        outputs = [Mock(stdout=encoded.getvalue()), Mock(stdout=(TSV_HEADER + word() + word(x=300)).encode())]
         with patch.object(pointer, "validate_process"), patch.object(pointer.subprocess, "run", side_effect=outputs) as run:
             with self.assertRaisesRegex(pointer.PointerError, "ambiguous"):
                 self.bridge.capture_label(self.message)
         self.assertEqual(run.call_count, 2)
         self.assertIsNone(self.bridge.device)
+
+    def use_screen(self, read):
+        """One black frame for every capture; read(pixels, call) answers each OCR."""
+        from PIL import Image
+        state = self.prepare_guard()
+        self.bridge.window = pointer.validate_window(state["activewindow"], state["monitors"], 42, [800, 600])
+        self.bridge.last_owned_cursor = state["cursorpos"].copy()
+        encoded = io.BytesIO()
+        Image.new("RGB", (800, 600)).save(encoded, format="PPM")
+        clock = {"now": NOW}
+        self.bridge.now_ms = lambda: clock["now"]
+        sizes = []
+
+        def run(arguments, **options):
+            clock["now"] += 200
+            if arguments[0] == "grim":
+                return Mock(stdout=encoded.getvalue())
+            with Image.open(io.BytesIO(options["input"])) as image:
+                sizes.append(image.size)
+            return Mock(stdout=(TSV_HEADER + read(sizes[-1], len(sizes))).encode())
+
+        for replaced in (patch.object(pointer, "validate_process"), patch.object(pointer, "report_stage"),
+                         patch.object(pointer.subprocess, "run", side_effect=run),
+                         patch.object(pointer.time, "sleep", side_effect=lambda seconds: clock.update(now=clock["now"] + round(seconds * 1000)))):
+            replaced.start()
+            self.addCleanup(replaced.stop)
+        return clock, sizes
+
+    def test_reads_near_the_projection_and_maps_an_enlarged_rendering_back(self):
+        self.request["projection"] = {"x": 500.4, "y": 300.2}
+        self.pointer_path.write_text(json.dumps(self.request))
+        # The plain picture reads F as E, the enlarged one reads the label.
+        _, sizes = self.use_screen(lambda size, call: word("HNXABCDEEGH*", x=100, y=60) if call == 1
+                                   else word("HNXABCDEFGH*", x=200, y=120, width=150, height=30))
+        destination, evidence = self.bridge.capture_label(self.message)
+        self.assertEqual(sizes, [(480, 280), (960, 560)])
+        self.assertEqual(evidence["captureBox"], [260, 160, 480, 280])
+        self.assertEqual(evidence["match"]["box"], [260 + 100, 160 + 60, 75, 15])
+        self.assertEqual(destination, {"x": 320 + 360 + 37, "y": 40 + 220 + 7})
+        self.assertEqual((evidence["attempt"], evidence["rendering"]), (1, "gray2"))
+
+    def test_a_banner_over_the_label_is_waited_out(self):
+        self.request["projection"] = {"x": 500, "y": 300}
+        self.pointer_path.write_text(json.dumps(self.request))
+        self.use_screen(lambda size, call: word() if call > 6 and size == (480, 280) else word("Entering"))
+        _, evidence = self.bridge.capture_label(self.message)
+        self.assertEqual(evidence["attempt"], 4)
+
+    def test_an_unread_label_is_answered_with_its_cause_before_the_deadline(self):
+        self.request["projection"] = {"error": "camera-missing"}
+        self.pointer_path.write_text(json.dumps(self.request))
+        clock, sizes = self.use_screen(lambda size, call: word("HNXABCDEEGH*", conf="92"))
+        with self.assertRaisesRegex(pointer.PointerError, r"HNXABCDEFGH was not read in \d+ frames.*HNXABCDEEGH\* \(92\)"):
+            self.bridge.capture_label(self.message)
+        self.assertGreater(len(sizes), 5)
+        self.assertEqual(set(sizes), {(800, 600)})
+        self.assertLess(clock["now"], self.message["deadlineEpochMs"])
+        self.assertTrue((self.directory / "pointer/hover-unread.png").is_file())
+        self.assertIsNone(self.bridge.device)
+
+    def test_a_stray_quote_does_not_hide_the_rows_after_it(self):
+        raw = TSV_HEADER + word('"Dead', x=10) + word()
+        self.assertEqual(pointer.parse_tsv(raw, "HNXABCDEFGH", [800, 600])["box"], [140, 80, 75, 15])
+
+    def test_an_unanswered_compositor_question_is_asked_once_more(self):
+        late = pointer.subprocess.TimeoutExpired("hyprctl", 1)
+        with patch.object(pointer.subprocess, "run", side_effect=[late, Mock(stdout='{"x": 1, "y": 2}')]):
+            self.assertEqual(self.bridge.cursor(), {"x": 1, "y": 2})
+        with patch.object(pointer.subprocess, "run", side_effect=[late, late]) as run:
+            with self.assertRaisesRegex(pointer.PointerError, "did not answer cursorpos twice"):
+                self.bridge.cursor()
+        self.assertEqual(run.call_count, 2)
+
+    def test_a_movement_stops_at_the_deadline_with_its_place(self):
+        state = self.prepare_guard()
+        self.bridge.device, self.bridge.ecodes = Mock(), Mock()
+        self.bridge.last_owned_cursor = state["cursorpos"].copy()
+        self.bridge.now_ms = lambda: self.message["deadlineEpochMs"]
+        with patch.object(pointer, "validate_process"), patch.object(pointer.time, "sleep"):
+            with self.assertRaisesRegex(pointer.PointerError, "deadline after 0 steps"):
+                self.bridge.move(self.message, {"x": 500, "y": 300})
+        self.bridge.device.write.assert_not_called()
+
+    def test_a_command_without_time_left_is_refused(self):
+        for deadline in (NOW, NOW + 20001, None):
+            self.message["deadlineEpochMs"] = deadline
+            with self.subTest(deadline=deadline), self.assertRaisesRegex(pointer.PointerError, "no time left"):
+                pointer.validate_envelope(self.message, NOW, self.policy)
 
     def test_revocation_between_motion_frames_stops_before_next_write(self):
         state = self.prepare_guard()

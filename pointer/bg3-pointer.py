@@ -31,7 +31,17 @@ UUID_PATTERN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 LABEL_ALPHABET = "ABCDEFGHJKLMNPQR"
 MAX_JSON_BYTES = 131072
 MAX_TSV_BYTES = 2097152
-MAX_CAPTURE_ATTEMPTS = 8
+# The label is read inside this box around the projected target, and in the whole
+# window every third frame, in case the projection is missing or wrong. The OCR
+# of a whole 2560x1440 frame took 1 to 2 s and missed most legible labels; a box
+# takes about 0.2 s for each rendering.
+LABEL_BOX = (480, 280)
+FULL_FRAME_EVERY = 3
+# Kept back from the reading so that the movement still ends inside the deadline.
+MOVEMENT_RESERVE_MS = 1500
+# (name, scale, how). No single rendering reads every recorded frame.
+RENDERINGS = (("gray", 1, "plain"), ("gray2", 2, "plain"), ("ink3", 3, "threshold"),
+              ("negative3", 3, "invert"), ("ink2", 2, "threshold"))
 REQUEST_KEYS = {
     "schemaVersion", "runId", "scenarioId", "stepId", "sequence", "operation",
     "casterUuid", "targetUuid", "spellId", "castGuid", "phase", "targetLabel",
@@ -45,6 +55,11 @@ class PointerError(RuntimeError):
 
 class LabelNotFound(PointerError):
     pass
+
+
+def report_stage(stage):
+    """Tell the runner where the helper is. It quotes the last line if no answer comes."""
+    print(stage, file=sys.stderr, flush=True)
 
 
 def integer(value, minimum=0, maximum=2 ** 53 - 1):
@@ -91,7 +106,8 @@ def parse_tsv(raw, label, viewport):
         integer(value, 1, 16384) for value in viewport
     ):
         raise PointerError("Invalid OCR viewport")
-    reader = csv.DictReader(io.StringIO(raw), delimiter="\t")
+    # Tesseract does not quote: a label read with a stray " must not join rows.
+    reader = csv.DictReader(io.StringIO(raw), delimiter="\t", quoting=csv.QUOTE_NONE)
     required = {"level", "left", "top", "width", "height", "conf", "text"}
     if not reader.fieldnames or not required.issubset(reader.fieldnames):
         raise PointerError("OCR TSV is missing required columns")
@@ -115,6 +131,26 @@ def parse_tsv(raw, label, viewport):
     if not candidates or candidates[0]["confidence"] < 70:
         raise LabelNotFound("OCR target label is absent or below confidence 70")
     return candidates[0]
+
+
+def near_readings(raw):
+    """Words that look like a harness label, for the message of a failed reading."""
+    rows = csv.DictReader(io.StringIO(raw), delimiter="\t", quoting=csv.QUOTE_NONE)
+    return [f"{row['text'].strip()[:20]} ({row.get('conf')})" for row in rows
+            if LABEL_PREFIX in (row.get("text") or "")]
+
+
+def label_box(request):
+    """The part of the viewport around the projected target, or None without a projection."""
+    projection = request.get("projection") or {}
+    x, y = projection.get("x"), projection.get("y")
+    width, height = request["viewport"]
+    if not finite_number(x) or not finite_number(y) or not (0 <= x < width and 0 <= y < height):
+        return None
+    box_width, box_height = min(LABEL_BOX[0], width), min(LABEL_BOX[1], height)
+    left = min(max(int(x) - box_width // 2, 0), width - box_width)
+    top = min(max(int(y) - box_height // 2, 0), height - box_height)
+    return left, top, box_width, box_height
 
 
 def read_json(path):
@@ -227,7 +263,7 @@ def validate_envelope(message, now_ms, policy):
         raise PointerError("Pointer command needs a bounded correlation id")
     if message.get("action") == "close":
         return None
-    if set(message) != {"id", "action", "pid", "startTimeTicks", "saveId", "runDirectory", "request"}:
+    if set(message) != {"id", "action", "pid", "startTimeTicks", "saveId", "runDirectory", "deadlineEpochMs", "request"}:
         raise PointerError("Pointer command has unsupported fields")
     request = message["request"]
     if (not isinstance(request, dict) or not REQUEST_KEYS.issubset(request)
@@ -268,6 +304,9 @@ def validate_envelope(message, now_ms, policy):
             or not 0 <= now_ms - request["observedAtEpochMs"] <= 2000
             or not now_ms < request["expiresAtEpochMs"]):
         raise PointerError("Pointer request is expired, future dated or stale")
+    if (not integer(message["deadlineEpochMs"])
+            or not now_ms < message["deadlineEpochMs"] <= request["expiresAtEpochMs"]):
+        raise PointerError("Pointer command has no time left before its deadline")
     viewport = request["viewport"]
     if not isinstance(viewport, list) or len(viewport) != 2 or not all(integer(value, 1, 16384) for value in viewport):
         raise PointerError("Pointer viewport is invalid")
@@ -307,12 +346,17 @@ class PointerBridge:
         return time.time_ns() // 1000000
 
     def hypr(self, query):
-        try:
-            result = subprocess.run(["hyprctl", query, "-j"], check=True, capture_output=True,
-                                    text=True, timeout=2)
-            return json.loads(result.stdout)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise PointerError("Hyprland state is unavailable") from error
+        # These are only questions, so one that the compositor left unanswered is asked again.
+        for last in (False, True):
+            try:
+                result = subprocess.run(["hyprctl", query, "-j"], check=True, capture_output=True,
+                                        text=True, timeout=1)
+                return json.loads(result.stdout)
+            except subprocess.TimeoutExpired as error:
+                if last:
+                    raise PointerError(f"Hyprland did not answer {query} twice in 1 s") from error
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise PointerError(f"Hyprland state is unavailable: {query}: {error}") from error
 
     def cursor(self):
         value = self.hypr("cursorpos")
@@ -398,11 +442,14 @@ class PointerBridge:
     def move(self, message, destination):
         current = self.guard(message, self.last_owned_cursor)
         self.open_device()
-        for _ in range(30):
+        for step in range(30):
             current = self.guard(message, current)
             if current == destination:
                 self.last_owned_cursor = current
                 return current
+            if self.now_ms() >= message["deadlineEpochMs"]:
+                raise PointerError(f"Pointer movement reached its deadline after {step} steps, "
+                                   f"at {current} on the way to {destination}")
             deltas = {}
             for key in ("x", "y"):
                 error = destination[key] - current[key]
@@ -436,6 +483,42 @@ class PointerBridge:
         finally:
             os.close(directory)
 
+    def ocr(self, image, message):
+        content = io.BytesIO()
+        image.save(content, "PPM")
+        timeout = min(3, (message["deadlineEpochMs"] - self.now_ms()) / 1000)
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired("tesseract", 0)
+        # One thread: a second one gains nothing on a small box and competes with the game.
+        return subprocess.run(
+            ["tesseract", "-", "stdout", "--psm", "11", "-l", "eng", "tsv"], input=content.getvalue(),
+            check=True, capture_output=True, timeout=timeout, env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+        ).stdout.decode("utf-8", "replace")
+
+    def read_label(self, frame, box, message, readings):
+        """Read one frame in several renderings. Return the match in viewport pixels, or None."""
+        from PIL import Image, ImageOps
+        left, top, width, height = box
+        part = frame.crop((left, top, left + width, top + height)).convert("L")
+        # Enlarging a whole frame costs seconds and gains nothing.
+        for name, scale, how in RENDERINGS if box[2:] != frame.size else RENDERINGS[:1]:
+            image = part if scale == 1 else part.resize((width * scale, height * scale), Image.Resampling.BICUBIC)
+            if how == "threshold":
+                image = image.point(lambda value: 0 if value > 150 else 255)
+            elif how == "invert":
+                image = ImageOps.invert(image)
+            raw = self.ocr(image, message)
+            try:
+                match = parse_tsv(raw, message["request"]["targetLabel"], [width * scale, height * scale])
+            except LabelNotFound:
+                readings.extend(near_readings(raw))
+                continue
+            x, y, word_width, word_height = match["box"]
+            match["box"] = [left + x // scale, top + y // scale,
+                            max(1, word_width // scale), max(1, word_height // scale)]
+            return match, name, raw
+        return None
+
     def capture_label(self, message):
         from PIL import Image
         request = message["request"]
@@ -445,50 +528,58 @@ class PointerBridge:
             raise PointerError("Pointer evidence directory is not owned by this run")
         x, y = self.window["at"]
         width, height = request["viewport"]
-        for attempt in range(MAX_CAPTURE_ATTEMPTS):
+        near, whole = label_box(request), (0, 0, width, height)
+        prefix = request["stepId"] + "-" if len(self.policy["steps"]) > 1 else ""
+        started, reading_ends = self.now_ms(), message["deadlineEpochMs"] - MOVEMENT_RESERVE_MS
+        readings, frame, attempt, timeouts = [], None, 0, 0
+        while attempt == 0 or self.now_ms() < reading_ends:
             self.guard(message, self.last_owned_cursor)
-            timeout = min(3, (request["expiresAtEpochMs"] - self.now_ms()) / 1000)
-            if timeout <= 0:
-                raise PointerError("Pointer OCR deadline expired")
-            prefix = request["stepId"] + "-" if len(self.policy["steps"]) > 1 else ""
+            box = whole if near is None or attempt % FULL_FRAME_EVERY == FULL_FRAME_EVERY - 1 else near
             stem = f"{prefix}hover-{attempt:02d}"
+            attempt += 1
+            report_stage(f"{request['stepId']} hover: frame {attempt}, {self.now_ms() - started} ms, "
+                         f"reading {request['targetLabel']} in {box}")
             try:
+                # PPM: the compression of a whole PNG frame costs more than the reading.
                 capture = subprocess.run(
-                    ["grim", "-s", "1", "-g", f"{x},{y} {width}x{height}", "-t", "png", "-"],
-                    check=True, capture_output=True, timeout=timeout,
+                    ["grim", "-s", "1", "-g", f"{x},{y} {width}x{height}", "-t", "ppm", "-"],
+                    check=True, capture_output=True, timeout=2,
                 ).stdout
                 self.guard(message, self.last_owned_cursor)
-                with Image.open(io.BytesIO(capture)) as image:
-                    if image.size != (width, height) or image.format != "PNG":
-                        raise PointerError("Captured BG3 pixels do not match the viewport")
-                    image.verify()
-                image_path = directory / (stem + ".png")
-                self.write_evidence(image_path, capture)
-                timeout = min(3, (request["expiresAtEpochMs"] - self.now_ms()) / 1000)
-                if timeout <= 0:
-                    raise PointerError("Pointer OCR deadline expired")
-                result = subprocess.run(
-                    ["tesseract", str(image_path), "stdout", "--psm", "11", "-l", "eng", "tsv"],
-                    check=True, capture_output=True, text=True, timeout=timeout,
-                )
+                frame = Image.open(io.BytesIO(capture))
+                if frame.size != (width, height) or frame.format != "PPM":
+                    raise PointerError("Captured BG3 pixels do not match the viewport")
+                frame.load()
+                self.write_image(directory / (stem + ".png"), frame.crop((box[0], box[1], box[0] + box[2], box[1] + box[3])))
+                found = self.read_label(frame, box, message, readings)
+            except subprocess.TimeoutExpired as error:
+                timeouts += 1
+                readings.append(f"{error.cmd[0] if isinstance(error.cmd, list) else error.cmd} timed out")
+                continue
+            except (OSError, subprocess.CalledProcessError) as error:
+                raise PointerError(f"Pointer capture or OCR failed: {error}") from error
+            if found is not None:
                 self.guard(message, self.last_owned_cursor)
-                self.write_evidence(directory / (stem + ".tsv"), result.stdout.encode("utf-8"))
-                match = parse_tsv(result.stdout, request["targetLabel"], request["viewport"])
+                match, rendering, raw = found
+                self.write_evidence(directory / (stem + ".tsv"), raw.encode("utf-8"))
                 left, top, box_width, box_height = match["box"]
                 return {"x": x + left + box_width // 2, "y": y + top + box_height // 2}, {
                     "match": match, "capture": f"pointer/{stem}.png", "tsv": f"pointer/{stem}.tsv",
-                    "attempt": attempt + 1, "viewport": request["viewport"], "window": self.window,
+                    "attempt": attempt, "rendering": rendering, "captureBox": list(box),
+                    "readingMs": self.now_ms() - started, "viewport": request["viewport"], "window": self.window,
                 }
-            except LabelNotFound:
-                if attempt + 1 == MAX_CAPTURE_ATTEMPTS:
-                    raise
-                time.sleep(0.15)
-            except subprocess.TimeoutExpired:
-                if attempt + 1 == MAX_CAPTURE_ATTEMPTS or self.now_ms() >= request["expiresAtEpochMs"]:
-                    raise PointerError("Pointer capture or OCR timed out") from None
-            except (OSError, subprocess.CalledProcessError) as error:
-                raise PointerError("Pointer capture or OCR failed") from error
-        raise PointerError("Pointer OCR attempts exhausted")
+            # The label may be under a banner of the game that is about to leave.
+            time.sleep(0.15)
+        if frame is not None:
+            self.write_image(directory / f"{prefix}hover-unread.png", frame)
+        raise PointerError(f"Target label {request['targetLabel']} was not read in {attempt} frames "
+                           f"({self.now_ms() - started} ms, {timeouts} timeouts); "
+                           f"nearest readings: {', '.join(readings[-6:]) or 'none'}")
+
+    def write_image(self, path, image):
+        content = io.BytesIO()
+        image.save(content, "PNG", compress_level=1)
+        self.write_evidence(path, content.getvalue())
 
     def close(self):
         if self.device is not None:
@@ -544,6 +635,7 @@ class PointerBridge:
             destination = self.before_cursor
             evidence = {"restored": True, "window": self.window}
         initial_movement_count = len(self.movements)
+        report_stage(f"{request['stepId']} {phase}: moving the pointer to {destination}")
         current = self.move(message, destination)
         self.completed_phases.add(phase)
         evidence.update(beforeCursor=self.before_cursor, lastOwnedCursor=self.last_owned_cursor,

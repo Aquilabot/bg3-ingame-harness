@@ -6,6 +6,11 @@ import type { Bg3PointerReply, Bg3PointerRequest } from "./pointer.js";
 import type { Bg3PointerPolicy } from "./scenario-catalog.js";
 
 const POINTER_SCRIPT = "pointer/bg3-pointer.py";
+// A client has to wait longer than this for one answer: the runner still has to find its request
+// and to publish the acknowledgment.
+const MOVEMENT_LIMIT_MS = 8000;
+// The helper gives up by itself this long before, so that its answer names the cause.
+const ANSWER_RESERVE_MS = 500;
 
 export async function checkBg3PointerDependencies(packageRoot: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
@@ -64,6 +69,7 @@ export function createBg3PointerDriver(options: {
     if (failure) throw failure;
     if (closed || childClosed) throw new Error("BG3 pointer backend is closed");
   };
+  const lastStage = () => stderr.trim().split("\n").at(-1) || "the helper reported nothing";
   child.stderr.on("data", (value: Buffer) => { stderr = (stderr + value.toString("utf8")).slice(-4000); });
   child.stdin.on("error", (error) => fail(error));
   lines.on("error", (error) => fail(error));
@@ -104,17 +110,19 @@ export function createBg3PointerDriver(options: {
     async move(request) {
       assertHealthy();
       if (pending) throw new Error("BG3 pointer backend is already processing input");
-      const timeoutMs = Math.min(8000, request.expiresAtEpochMs - Date.now());
+      const timeoutMs = Math.min(MOVEMENT_LIMIT_MS, request.expiresAtEpochMs - Date.now());
       if (timeoutMs <= 0) throw new Error("BG3 pointer input already expired");
       const id = String(++nextId);
+      const deadlineEpochMs = Date.now() + Math.max(1, timeoutMs - ANSWER_RESERVE_MS);
       const reply = await new Promise<Bg3PointerReply>((resolve, reject) => {
         pending = { id, resolve, reject, timer: setTimeout(() => {
-          fail(new Error("BG3 pointer backend timed out"));
+          fail(new Error(`BG3 pointer backend timed out: no answer to ${request.stepId} ${request.phase} in ${timeoutMs} ms; `
+            + `last stage: ${lastStage()}`));
         }, timeoutMs) };
         child.stdin.write(JSON.stringify({
           id, action: request.phase, request,
           pid: options.processIdentity.pid, startTimeTicks: options.processIdentity.startTimeTicks,
-          saveId: options.saveId, runDirectory: options.runDirectory,
+          saveId: options.saveId, runDirectory: options.runDirectory, deadlineEpochMs,
         }) + "\n", (error) => { if (error) fail(error); });
       });
       assertHealthy();
