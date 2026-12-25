@@ -174,8 +174,10 @@ end)
 case('snapshot bounds the interrupt container', function()
     local w = world(3)
     local many = {}
-    for i = 1, 257 do many[i] = 'h2' end
+    for i = 1, 1024 do many[i] = 'h2' end
     w.Actor.InterruptContainer.Interrupts = many
+    assert(pcall(w.Helper.Snapshot, 'owned', 'Interrupt_EX_Test'))
+    many[1025] = 'h2'
     assert(not pcall(w.Helper.Snapshot, 'owned', 'Interrupt_EX_Test'))
 end)
 -- SE hands out InterruptInteractionTypes bitfields. Every value the

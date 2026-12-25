@@ -256,6 +256,10 @@ BG3 fills in what it creates over some ticks, and what you read before that is w
 
 Both take one UUID or a list, and a timeout in milliseconds as last argument (5000 by default) after which the run ends with the names. The numbers are from BG3 4.1.1.7854485 with Script Extender 33.0.0.0. The two waits themselves have only run in the offline tests.
 
+##### Which entities stand on a tile
+
+Ask `Ext.Level.GetEntitiesOnTile(point)`. `Ext.Level.GetTileDebugInfo(point)` returns one shared row whose `Entities` only change on a tile with metadata; on any other tile they repeat the list of the last one that had some. Its other fields are right when the lookup succeeds. One run showed it, and the source of Script Extender 33 (`Level.inl`) explains it.
+
 ##### Where a jump may land
 
 The rule is read in the executable of BG3 4.1.1.7854485 (Steam build 27290467): every 0.5 m tile that the square of 0.249 m around the landing touches has to be free, and a creature shuts every tile that the square of 0.499 m around it touches. `LandingTile.CLEAR` (1.25 m along x or along z) follows from those numbers.
@@ -574,6 +578,14 @@ This is read in the source, for BG3 4.1.1.7854485 (Steam build 27290467) with Sc
 ### Character-creation scenarios
 
 `"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class (`classUuid`), race, subrace and race passive (`racePassiveId`). For a race that offers several passives at once, use `racePassiveGroups` instead of `racePassiveId`: one or two entries such as `{ "capacity": 2, "passiveIds": ["MyMod_TraitA", "MyMod_TraitB"] }`, where `capacity` (1 to 9) is the number of picks of that selector and must equal the number of IDs. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. It closes the two tutorial questions that BG3 may open during creation. Any other message box is described in the error of the run and left alone. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
+
+#### A background that BG3 does not take
+
+In 3 of 111 creations of the private project, BG3 ignored the background: the race, its passives and the class were in place, the harness wrote the same background again on every poll, and the phase used its whole 180 s. The client now writes another background after 10 s, so that the next write is a change. If BG3 still has not taken it after 60 s, and the phase has not used its 180 s before, the run ends with `campaign-start-stalled`. That is an error for which `--relaunch-after-crash` repeats the campaign, and its message has what the menu reads and how many times it was written. The three failures were seen in the game. This way out has only run in the offline tests: no run in the game is known to have needed it since.
+
+#### Characters above level 12
+
+BG3 has two limits, and both are in `ExtraData`. `MaxXPLevel` is 12, and `MaximumXPCap` is 200000 (SharedDev). A test mod that adds `Level13` to `Level19` and raises only the first one works up to level 15: level 16 needs 205000 experience, `SetLevel` writes it, and the available level stays at 15 without an error. That was measured in two runs. Raise `MaximumXPCap` too, to 355000 or more for level 20. Classes also need their progression rows above 12. The levels with the higher cap have not been proven in the game yet.
 
 #### The intro of a new campaign
 

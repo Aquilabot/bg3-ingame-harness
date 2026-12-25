@@ -10,7 +10,8 @@ local Preferences = { ASK = 1, ENABLED = 2, PROMPT = 3,
     -- which the probe reports and never answers.
     OwnInterruptPattern = "^Interrupt_" }
 local Identity = Mods.BG3InGameHarness.EntityIdentity
-local CONTAINER_BUDGET = 256
+-- A character of level 14 with a large mod held 264 interrupts, more than the first budget of 256.
+local CONTAINER_BUDGET = 1024
 
 local function nativeInterrupt(interrupt)
     return type(interrupt) == "string" and #interrupt <= 200 and interrupt:match("^Interrupt_[%w_]+$") ~= nil

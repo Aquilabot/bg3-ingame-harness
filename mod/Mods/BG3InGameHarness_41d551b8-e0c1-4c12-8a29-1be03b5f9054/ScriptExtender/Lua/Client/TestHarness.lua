@@ -905,20 +905,22 @@ local function selectClass(creation, plan, state)
     return selector.Select(creation, plan, state, safeGetProperty, safeSetProperty)
 end
 
-local function selectBackground(creation, creationPlan)
+-- In 3 of 111 creations BG3 did not take the background: the race, its passives and the class were in place and
+-- each poll wrote it again for the 180 s of the phase. Another background first makes the next write a change.
+local BACKGROUND_OTHER_MS, BACKGROUND_STALL_MS = 10000, 60000
+local function selectBackground(creation, creationPlan, state, now)
     local backgrounds = safeGetProperty(creation, "SelectableBackgrounds")
     if backgrounds == nil then
         return false, "background-list-unavailable"
     end
 
-    local selected = nil
+    local selected, other, count = nil, nil, 0
     local requestedUuid = creationPlan.backgroundUuid:lower()
     local iterated = pcall(function()
         for _, background in ipairs(backgrounds) do
-            if uuidOf(background) == requestedUuid then
-                selected = background
-                break
-            end
+            count = count + 1
+            if uuidOf(background) == requestedUuid then selected = selected or background
+            else other = other or background end
         end
     end)
     if not iterated then
@@ -927,11 +929,28 @@ local function selectBackground(creation, creationPlan)
     if selected == nil then
         return false, "background-not-found"
     end
-    if uuidOf(safeGetProperty(creation, "SelectedBackground")) ~= requestedUuid
-        and not safeSetProperty(creation, "SelectedBackground", selected) then
+    local function taken() return uuidOf(safeGetProperty(creation, "SelectedBackground")) == requestedUuid end
+    if taken() then
+        -- BG3 may still drop it while the interface settles: that is another wait, with its own clock.
+        state.BackgroundHeld = nil
+        return true, nil
+    end
+    local held = state.BackgroundHeld or { Since = now, OtherAt = now, Writes = 0, Others = 0 }
+    state.BackgroundHeld = held
+    if now - held.Since >= BACKGROUND_STALL_MS then
+        return false, "background-selection-stalled", ("BG3 did not take the background in %d s: it reads %s after %d writes and %d of another one, %d offered")
+            :format((now - held.Since) // 1000, tostring(uuidOf(safeGetProperty(creation, "SelectedBackground"))), held.Writes, held.Others, count)
+    end
+    if other ~= nil and now - held.OtherAt >= BACKGROUND_OTHER_MS then
+        held.OtherAt, held.Others = now, held.Others + 1
+        safeSetProperty(creation, "SelectedBackground", other)
+        return false, "background-selection-mismatch"
+    end
+    held.Writes = held.Writes + 1
+    if not safeSetProperty(creation, "SelectedBackground", selected) then
         return false, "background-write-rejected"
     end
-    if uuidOf(safeGetProperty(creation, "SelectedBackground")) ~= requestedUuid then
+    if not taken() then
         return false, "background-selection-mismatch"
     end
     return true, nil
@@ -2196,8 +2215,11 @@ local function startCharacterCreationAutomation(arm, command)
                     waitForPhaseUi(groupsError, "Requested racial passive groups are not yet selected in Character Creation")
                     return
                 end
-                local selected, selectionError = selectBackground(creation, command.creationPlan)
-                if not selected then
+                local selected, selectionError, stall = selectBackground(creation, command.creationPlan, state, localNow)
+                if selectionError == "background-selection-stalled" then
+                    -- The background is offered, so this is no verdict of the scenario.
+                    fail("campaign-start-stalled", stall)
+                elseif not selected then
                     waitForPhaseUi(
                         selectionError,
                         command.creationPlan.backgroundName

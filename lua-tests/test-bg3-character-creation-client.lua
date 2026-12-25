@@ -1041,6 +1041,56 @@ do
     )
 end
 
+-- BG3 drops the background it was given: it reads the same other one after every write.
+for _, stuck in ipairs({ "until-another", "always", "dropped-later" }) do
+    local wanted, other = "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000009"
+    local environment = createEnvironment("run-held-background-" .. stuck, "character-creation", {
+        CreationPlan = { kind = "background", backgroundUuid = wanted, backgroundName = "Held Background",
+            requiredTransitionModUuid = "00000000-0000-0000-0000-000000000003" }
+    })
+    local first = textContext("ls.VMSelectable", { Guid = other, Name = "First" }, { Name = "String" })
+    local requested = textContext("ls.VMSelectable", { Guid = wanted, Name = "Held" }, { Name = "String" })
+    local third = textContext("ls.VMSelectable", { Guid = "00000000-0000-0000-0000-000000000008", Name = "Third" }, { Name = "String" })
+    local creation = dataContext("gui::DCCharacterCreation", {
+        SelectableBackgrounds = { third, requested, first }, SelectedBackground = first, CharacterName = "Tav", CanEditName = true,
+        Validity = dataContext("gui::CCValidity", { Name = true }), CharacterCreationStep = "Gameplay", IsCharacterComplete = true
+    })
+    creation.SetProperty = function(self, name, value)
+        if name == "SelectedBackground" and stuck ~= "dropped-later" and value == requested and self.SelectedBackground == first then return end
+        if name == "SelectedBackground" and stuck == "always" then return end
+        rawset(self, name, value)
+    end
+    local flowPage = dataContext("Noesis::ListBox", { Name = "flowPage", SelectedIndex = 0, VisualChildrenCount = 0 })
+    flowPage.SetProperty = function(self, name, value) rawset(self, name, value) end
+    local root = visualWithContext(creation)
+    local elements = backgroundElements(creation, { flowPage = flowPage })
+    local children = { flowPage, elements.backgroundTab, elements.gameplayTabs, elements.backgroundPanel }
+    -- The panel never opens, so the client goes on asking for the background.
+    if stuck == "dropped-later" then table.remove(children) end
+    root.VisualChildrenCount = #children
+    root.Find = function() return nil end
+    root.VisualChild = function(_, index) return children[index] end
+    environment.SetRoot(root)
+    for second = 1, 70 do
+        environment.SetEpochMilliseconds(1000 + second * 1000)
+        if environment.TimerCount() == 0 then break end
+        environment.RunNextTimer()
+        if stuck == "dropped-later" and second == 65 then
+            assert(creation.SelectedBackground == requested, "the background was not selected")
+            creation.SelectedBackground = first
+        elseif creation.SelectedBackground == requested and stuck ~= "dropped-later" then break end
+    end
+    local result = environment.SavedValue(environment.RunRoot .. "/client-error.json")
+    if stuck == "dropped-later" then
+        assert(creation.SelectedBackground == requested and result == nil, "a background dropped after a minute was not written again")
+    elseif stuck == "until-another" then
+        assert(creation.SelectedBackground == requested and result == nil, "another background first did not free the selection")
+    else
+        assert(result ~= nil and result.error.code == "campaign-start-stalled", "a background that BG3 never takes must repeat the campaign")
+        assert(result.error.message:find("it reads " .. other, 1, true) and result.error.message:find("3 offered", 1, true), result.error.message)
+    end
+end
+
 do
     local environment = createEnvironment("run-runtime", "runtime")
     assert(environment.Harness.CharacterCreationAutomationStarted == false, "Runtime arm started character creation automation")
