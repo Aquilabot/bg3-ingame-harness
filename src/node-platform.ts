@@ -5173,12 +5173,7 @@ export function createNodeBg3TestPlatform(
       const deadline = Date.now() + timeoutMs;
 
       do {
-        throwIfInterrupted();
-        await engineLogArchives.get(launch.runId)?.assertNoCrash();
-        const current = await readProcessIdentity(launch.processIdentity.pid);
-        if (current?.startTimeTicks !== launch.processIdentity.startTimeTicks) {
-          throw new Error("BG3 exited before the requested save finished loading");
-        }
+        await assertLaunchRunning(launch, "BG3 exited before the requested save finished loading");
         if (!(await validateScriptExtenderLoaded(launch.processIdentity, gameRoot))) {
           await wait(FILE_POLL_MS);
           continue;
@@ -5237,16 +5232,7 @@ export function createNodeBg3TestPlatform(
         maxBytes: MAX_RESULT_BYTES,
         now: Date.now,
         sleep: async (durationMs) => wait(durationMs),
-        assertGameRunning: async () => {
-          throwIfInterrupted();
-          await engineLogArchives.get(launch.runId)?.assertNoCrash();
-          const current = await readProcessIdentity(launch.processIdentity.pid);
-          if (current?.startTimeTicks !== launch.processIdentity.startTimeTicks) {
-            throw new Error(
-              "BG3 exited before the character-creation client became ready",
-            );
-          }
-        },
+        assertGameRunning: async () => assertLaunchRunning(launch, "BG3 exited before the character-creation client became ready"),
         readAcknowledgement: async () => {
           try {
             const metadata = await stat(readyPath);
@@ -5329,16 +5315,7 @@ export function createNodeBg3TestPlatform(
         maxBytes: MAX_RESULT_BYTES,
         now: Date.now,
         sleep: async (durationMs) => wait(durationMs),
-        assertGameRunning: async () => {
-          throwIfInterrupted();
-          await engineLogArchives.get(launch.runId)?.assertNoCrash();
-          const current = await readProcessIdentity(launch.processIdentity.pid);
-          if (current?.startTimeTicks !== launch.processIdentity.startTimeTicks) {
-            throw new Error(
-              "BG3 exited before the builtin bridge observed loaded mods",
-            );
-          }
-        },
+        assertGameRunning: async () => assertLaunchRunning(launch, "BG3 exited before the builtin bridge observed loaded mods"),
         readStartupError: async () => readObservedFile(startupErrorPath),
         readAutosaveGuard: async () => readObservedFile(autosaveGuardPath),
         readObservation: async () => readObservedFile(observationPath),

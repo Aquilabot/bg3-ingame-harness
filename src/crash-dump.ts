@@ -134,7 +134,9 @@ export async function matchesLevelMapRace(fault: Bg3CrashFault, binDirectory: st
 }
 
 export async function readBg3NativeCrash(dumpPath: string, binDirectory: string): Promise<Bg3NativeCrash> {
-  const fault = parseBg3CrashFault(await readFile(dumpPath));
+  // A dump that cannot be read is still named, and the error of the exit keeps its own words.
+  const contents = await readFile(dumpPath).catch(() => undefined);
+  const fault = contents === undefined ? undefined : parseBg3CrashFault(contents);
   return {
     dump: path.basename(dumpPath),
     ...(fault === undefined ? {} : { fault }),

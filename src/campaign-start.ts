@@ -29,7 +29,10 @@ export function bg3CampaignNeverStarted(errorCode: string | undefined): errorCod
   return errorCode !== undefined && NEVER_STARTED_CODES.has(errorCode);
 }
 
-/** The code of a crash that says nothing about the scenario of a campaign, because BG3 died before it began. */
+/**
+ * The code of a crash of BG3 itself in a campaign, which says nothing about its scenario. It was seen only as the
+ * campaign entered the world; the moment is not checked.
+ */
 export function bg3CampaignCrashCode(error: unknown): string | undefined {
   return error instanceof Bg3NativeCrashError && error.crash.levelMapRace ? BG3_CAMPAIGN_LEVEL_MAP_RACE : undefined;
 }

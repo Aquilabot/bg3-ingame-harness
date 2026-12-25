@@ -136,7 +136,7 @@ If BG3 left a crash dump, the error of the run says what is in it: the file, the
 ERROR runtime: BG3 exited before the Server result was available: CrashDump - <date>.dmp (read of 0x78 at bg3_dx11.exe+0x1fb6265)
 ```
 
-The offset belongs to one build of the game. A dump that is cut short, or whose instruction lies outside every module, is named without the rest.
+The offset belongs to one build of the game. A dump that is cut short, or whose instruction lies outside every module, is named without the rest. An empty dump is not named.
 
 One crash is told apart because it says nothing about the scenario. A mod that skips the tutorial by asking for the next level can do so while the client still prepares the first one. The client then hears that both levels were loaded in one update and starts to read the world map files of each. BG3 has one slot for such a batch and does not cancel the first, so when that one finishes at the wrong moment it clears the slot of the second, and BG3 reads through null and closes. Any player with such a mod runs the same risk. The run ends with `campaign-level-map-race`, which counts as a campaign that never started, and with `--relaunch-after-crash` the campaign goes once more. A second such crash of the same campaign is an error.
 
@@ -290,7 +290,7 @@ local x, y, z = Osi.FindValidPosition(px, Tile.Height(px, py, pz), pz, 0.3, atta
 if x ~= nil then y = Tile.Height(x, y, z) end
 ```
 
-In one run of the private project a search for level ground beside a target took the answer as it came. Its attacker, who had no movement to walk with, ended 0.66 m below the target and 1.91 m from it, and BG3 closed the melee cast with `CantFindCastPosition`. In another run a creature stood 0.34 m below the height of the answer. So judge an arrival by its horizontal distance. The search with the read height has only run in offline tests. This library has no search of that kind: `SpawnNear` looks for ground and not for level ground.
+In one run of the private project a search for level ground beside a target took the answer as it came. Its attacker, who had no movement to walk with, ended 0.66 m below the target and 1.91 m from it, and BG3 closed the melee cast with `CantFindCastPosition`. In another run a creature stood 0.34 m below the height of the answer. So judge an arrival by its horizontal distance. With the read height the same scenario passed in the game. This library has no search of that kind: `SpawnNear` looks for ground and not for level ground.
 
 ##### Where a jump may land
 
@@ -341,7 +341,7 @@ BG3 offers no reaction for some saving throws, whatever the conditions of the in
 
 - **The save that a status asks for**, as it lands (`OnApplyRoll`), on its turn (`OnTickRoll`) or to end (`RemoveConditions`). Auras and lasting effects make theirs this way. Read in the executable: outside a cast an interrupt comes only from a hit on a target, the roll of a passive, movement, the impact of a projectile, a death or a status that was applied. The last one tells of the status and not of its save. In two runs an automatic reaction to a failed save stayed silent through 20 s of such an effect, but they did not record whether the effect rolled.
 - **The save that keeps a concentration.** Measured: an automatic reaction without cost or range did not run in any of 48 of them, in two runs. The same reaction rerolled an attack.
-- **Death saves.** Not measured. It follows from the interrupts of the game, whose conditions know only attacks and saving throws.
+- **Death saves.** Measured once: two test interrupts without a condition on the roll heard an ordinary save of a creature and not its death save. The interrupts of the game agree, because their conditions know only attacks and saving throws.
 
 So a probe that waits for one of these ends without a window. A rule that has to answer them needs something prepared before the roll. A save for concentration came only with `ServerRollFinishedEvent`, and not with `SavingThrowRolledEvent`, in the run that listened to both.
 
