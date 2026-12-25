@@ -246,6 +246,7 @@ The context passed to `Run` offers:
 - `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.
 - While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the last three reasons, even behind a long value; one that passes is left alone. The log stops after 40 refusals and the reasons do not. The words of the reason, such as `InvalidTarget` or `CantCast`, are those of BG3 4.1.1.7854485 (Steam build 27290467) through Script Extender 33.0.0.0.
 - A cast that takes its own spell away is no failed cast. When an effect of the spell removes the status that unlocks it, BG3 runs the whole effect, finds that the caster no longer has the spell and closes the cast with `CastSpellFailed` and `CantCast` instead of `CastedSpell`. The log row then has `Spent`, and `Mods.BG3InGameHarness.CastRefusals.SpentItself(caster, spell)` is true once BG3 has closed the last cast of that spell. Judge such a cast by both, `casted or SpentItself(caster, spell)`, and prove its effect as well. A refused cast has action 0 and never counts. When Lua removes the status, the cast may also end first with `CastedSpell`. The private project saw this end in the game (BG3 4.1.1.7854485, Script Extender 33.0.0.0) and judged it by a list of its spells; the function is new here and has only run in the offline tests.
+- Outside a fight, keep a player near every creature that has to act. About 62 m from every player an NPC could not cast. In one run BG3 closed its melee cast with `CantFindCastPosition` and action 0, on open ground and 1.2 m from its target; in two others the cast started and never ended. BG3 puts creatures that far from the players to sleep, and `Ext.Entity.Get(uuid).ServerCharacter.Activated` says whether one is awake. Have a player that the fixture owns there, and wait until the caster and its target are both awake before the cast. The scenario of the endless cast passed once its caster was such a player. The distance at which a creature falls asleep was not measured.
 - Cleanup waits until BG3 finished building every spawned character. Deleting one earlier closes the game.
 
 ##### What a new creature or object does not have yet
@@ -260,6 +261,8 @@ Both take one UUID or a list, and a timeout in milliseconds as last argument (50
 ##### Which entities stand on a tile
 
 Ask `Ext.Level.GetEntitiesOnTile(point)`. `Ext.Level.GetTileDebugInfo(point)` returns one shared row whose `Entities` only change on a tile with metadata; on any other tile they repeat the list of the last one that had some. Its other fields are right when the lookup succeeds. One run showed it, and the source of Script Extender 33 (`Level.inl`) explains it.
+
+The list has items as well as creatures: a torch on the wall and a ladder stood in it. So a check such as "nobody else stands here" has to leave out what is no character, `Osi.IsCharacter(uuid) == 1`. And an entity in the list does not mean that the tile is taken. What shuts a tile is in its flags, which `LandingTile.Shut` reads.
 
 ##### Where a jump may land
 
@@ -511,6 +514,19 @@ local law = dofile("status-law.lua").New({ Now = clock, Field = function(status,
 local acts, told, ended = law:Acts(target, "MYMOD_BURST", 0, source) -- told: StatusApplied is raised
 ```
 
+#### One status from two auras
+
+Give each aura of your mod a status of its own. An aura gives its status to a creature once, when the creature comes into its list, and from then on only checks that it is inside. When the creature leaves or the aura ends, BG3 removes every row of that status on it that has the same bearer, also the one that another aura of that bearer gave. The other aura does not give it back until the creature has left and come in again.
+
+In one run a creature stood in two auras of the same bearer that gave one status, and the end of one aura took it away for both. With a status for each aura the same scenario passed, and so did two more with other auras and two casters. Auras of two bearers do not disturb each other. The law is read in the executable of the version above.
+
+#### What the events of a hit and a status say
+
+- The damage of a status behind a saving throw (`OnTickRoll`, `OnApplyRoll`) has the cause `None` in `BeforeDealDamage`. Without a save it is `StatusTick`. So `None` does not mean that nobody caused it: `Originator.StatusId` names the status. About 130 to 145 ms later an `AttackedBy` follows with the whole amount, the cause `Attack` and the story action of the cast. One run measured it, on entry and on a tick.
+- `Osi.HasActiveStatus` answers 1 before `StatusApplied` reaches a listener. A test that waits for the status and then reads what a listener wrote can come too early, so wait for the record of the listener. One run failed for this.
+- `Died` comes when the animation of the death ends. That was 300 to 1500 ms after the last hit for NPCs, and 2.7 s after `Dying` for a member of the party in turn-based mode. A rule that has to act at the moment of the death listens to `Dying`.
+- A number of `ExtraData` is a float in Lua: `Ext.Stats.GetStatsManager().ExtraData` answers 20.0 for a key that was written as 20. So `"1d" .. value` is `1d20.0` and `math.type` is not `integer`. Use `math.tointeger`, and let the double of an offline test answer a float too: one that answers 20 hides the mistake.
+
 #### Is a cast over?
 
 A rule that marks a creature while a cast lives cannot wait for `SpellCastState` to go away: in one run it was still on the entity of the cast 1.5 s after `CastedSpell`, and the mark met the rolls of the next cast. `SpellCastFinishedEvent` comes on the same entity when the cast ends, with `None` as its result, and when BG3 refuses it, with the reason.
@@ -627,6 +643,8 @@ In 3 of 111 creations of the private project, BG3 ignored the background: the ra
 #### Characters above level 12
 
 BG3 has two limits, and both are in `ExtraData`. `MaxXPLevel` is 12, and `MaximumXPCap` is 200000 (SharedDev). A test mod that adds `Level13` to `Level19` and raises only the first one works up to level 15: level 16 needs 205000 experience, `SetLevel` writes it, and the available level stays at 15 without an error. That was measured in two runs. Raise `MaximumXPCap` too, to 355000 or more for level 20. Classes also need their progression rows above 12. The levels with the higher cap have not been proven in the game yet.
+
+The proficiency bonus stays at 4 as well. Its level map, `StandardProficiencyBonusScale`, ends at level 9 in the game, and 45 readings of `Stats.ProficiencyBonus` at levels 13 to 15 gave 4. A test mod that needs the bonus of those levels has to continue the map, with 5 at level 13 and 6 at level 17. That repair has not been seen in the game yet.
 
 #### The intro of a new campaign
 
