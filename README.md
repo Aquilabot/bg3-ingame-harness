@@ -337,6 +337,14 @@ Preferences and open windows are restored during cleanup. `Mods.BG3InGameHarness
 
 BG3 stores the default of a reaction some time after it registers it, over what a script wrote meanwhile. Three runs of the private project (BG3 4.1.1.7854485, Steam build 27290467, Script Extender 33.0.0.0) wrote even over a default that was already stored, less than a second after the observer became a player, and the popup opened all the same. So the helpers guard each written value for 10 s: whenever the default comes back they write the choice again, and the log tells how long after the choice that was. To change your mind within those 10 s, call the helper again; a default that you write into the component yourself is taken for the one of BG3.
 
+BG3 offers no reaction for some saving throws, whatever the conditions of the interrupt say:
+
+- **The save that a status asks for**, as it lands (`OnApplyRoll`), on its turn (`OnTickRoll`) or to end (`RemoveConditions`). Auras and lasting effects make theirs this way. Read in the executable: outside a cast an interrupt comes only from a hit on a target, the roll of a passive, movement, the impact of a projectile, a death or a status that was applied. The last one tells of the status and not of its save. In two runs an automatic reaction to a failed save stayed silent through 20 s of such an effect, but they did not record whether the effect rolled.
+- **The save that keeps a concentration.** Measured: an automatic reaction without cost or range did not run in any of 48 of them, in two runs. The same reaction rerolled an attack.
+- **Death saves.** Not measured. It follows from the interrupts of the game, whose conditions know only attacks and saving throws.
+
+So a probe that waits for one of these ends without a window. A rule that has to answer them needs something prepared before the roll. A save for concentration came only with `ServerRollFinishedEvent`, and not with `SavingThrowRolledEvent`, in the run that listened to both.
+
 ### Native windows
 
 `context:DriveClientWindow(kind, stepId, options, ready)` has the client of the host work one window of the game, in a runtime scenario that never saves. One step runs at a time and each `stepId` is used once per run. `ready(report, failure)` hears what the client read, and `failure` says why it did not get what was asked for. The scenario goes on in both cases and decides what that means. `timeoutMs` in the options is 60000 by default. The client also writes the whole report to the folder of the run.
@@ -554,6 +562,12 @@ In one run a creature stood in two auras of the same bearer that gave one status
 - `Osi.HasActiveStatus` answers 1 before `StatusApplied` reaches a listener. A test that waits for the status and then reads what a listener wrote can come too early, so wait for the record of the listener. One run failed for this.
 - `Died` comes when the animation of the death ends. That was 0.3 to 1.5 s after the hit or the script that killed an NPC, and 2.7 s after `Dying` for a member of the party in turn-based mode. A rule that has to act at the moment of the death listens to `Dying`.
 - A number of `ExtraData` is a float in Lua: `Ext.Stats.GetStatsManager().ExtraData` answers 20.0 for a key that was written as 20. So `"1d" .. value` is `1d20.0` and `math.type` is not `integer`. Use `math.tointeger`, and let the double of an offline test answer a float too: one that answers 20 hides the mistake.
+
+#### What a roll says about its dice
+
+- **A dropped die is no Advantage.** In `SavingThrowRolledEvent`, `ConditionRoll.Roll.Result.DiscardedDiceTotal` is the die that BG3 left out, and it can be there although the save had neither Advantage nor Disadvantage: in 78 of 162 saves of the logs without either flag. Read the flags in `ConditionRoll.Roll.Roll`. The `Advantage` and `Disadvantage` of the event itself only repeat what the condition of the functor asked for, and a boost never shows there. Both flags of the roll are true when the two cancel each other.
+- **`Result.RollsCount` is empty for most rolls.** BG3 fills it only when the roller has a `Reroll` boost for that type of roll. That is read in the executable, and the logs agree: the list was empty in all 69 rolls of a d20 without one and had a row in all 12 with `Reroll(Attack,1,true)`. To read the damage dice give the attacker `Reroll(Damage,0,false)`, which rerolls nothing because no face is 0. In one run a rule then read both dice of a Sneak Attack. `MinimumRollResult` and `MaximumRollResult` act after the list is written.
+- **`CriticalHit(AttackTarget,Failure,Never)` refuses only the critical miss.** The target can still take a critical hit, which doubles the dice that a test counts. Give it `CriticalHit(AttackTarget,Success,Never)` as well. This is read in the stats of the game, where adamantine armour has the second one.
 
 #### Is a cast over?
 
