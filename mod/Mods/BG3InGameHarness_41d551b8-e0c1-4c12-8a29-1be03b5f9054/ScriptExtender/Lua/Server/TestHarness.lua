@@ -1454,9 +1454,13 @@ function TestHarness.CheckCheckpoint(phase, fields)
         if count > MAX_CHECKPOINT_FIELDS or type(key) ~= "string" or #key == 0 or #key > 64
             or not key:match("^[A-Za-z][A-Za-z0-9_]*$")
             or (kind ~= "string" and kind ~= "number" and kind ~= "boolean")
-            or (kind == "string" and #value > MAX_CHECKPOINT_STRING)
             or (kind == "number" and (value ~= value or value == math.huge or value == -math.huge)) then
-            error("Checkpoint fields must be bounded strings, finite numbers or booleans")
+            error("Checkpoint fields must be at most " .. MAX_CHECKPOINT_FIELDS
+                .. " named strings, finite numbers or booleans, refused at " .. tostring(key):sub(1, 64))
+        end
+        if kind == "string" and #value > MAX_CHECKPOINT_STRING then
+            error("Checkpoint field " .. key .. " of " .. phase .. " holds " .. #value .. " bytes, over the limit of "
+                .. MAX_CHECKPOINT_STRING .. ": print a list or a long text to the log instead")
         end
         data[key] = value
     end

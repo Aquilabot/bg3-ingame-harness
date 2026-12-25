@@ -390,10 +390,13 @@ do
         { nan = 0/0 }, { long = string.rep("x", 513) }, { [1] = "array" }, setmetatable({}, {}) }) do
         assert(not pcall(context.Checkpoint, context, "valid", invalid), "accepted invalid checkpoint fields")
     end
+    local _, long = pcall(context.Checkpoint, context, "read", { rows = string.rep("x", 513) })
+    assert(tostring(long):find("Checkpoint field rows of read holds 513 bytes, over the limit of 512", 1, true), tostring(long))
+    assert(context:Checkpoint("read", { rows = string.rep("x", 512) }))
     assert(not pcall(context.Checkpoint, context, "../../outside", {}), "phase escaped the run path")
     local large = {}; for i = 1, 33 do large["field" .. i] = i end
     assert(not pcall(context.Checkpoint, context, "valid", large), "unbounded checkpoint map accepted")
-    for i = 3, 256 do assert(context:Checkpoint("bounded", { sequence = i })) end
+    for i = 4, 256 do assert(context:Checkpoint("bounded", { sequence = i })) end
     assert(not pcall(context.Checkpoint, context, "overflow", {}), "unbounded checkpoint count accepted")
     context:Finish()
     local attempts = environment.AllSaveFileAttempts()
