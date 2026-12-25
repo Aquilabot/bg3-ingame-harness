@@ -1685,6 +1685,33 @@ local function createContext(state)
             function() return activeRun == state and not state.Completed and not state.Finalizing end, trigger, ready)
     end
 
+    -- Has the client of the host drive one native window (ClientWindows.lua). ready(report, failure)
+    -- hears what it read, and the reason when it did not get what was asked for.
+    function context:DriveClientWindow(kind, stepId, options, ready)
+        local host = Mods.BG3InGameHarness.EntityIdentity.Canonical(Osi.GetHostCharacter())
+        if activeRun ~= state or state.Completed or state.Finalizing
+            or state.Command.mode ~= "runtime" or state.Command.savePolicy ~= "never"
+            or type(options) ~= "table" or type(ready) ~= "function"
+            or not isBoundedNonBlankString(stepId, 73) or not stepId:match("^[%w][%w_-]*$")
+            or host == nil or self:GetDeadlineEpochMs() == nil then
+            error("A client window step requires an active runtime scenario that never saves")
+        end
+        local timeout = options.timeoutMs or 60000
+        if not isPositiveInteger(timeout) then error("The timeout of a client window step must be a positive number of milliseconds") end
+        state.ClientWindowIds = state.ClientWindowIds or {}
+        if state.ClientWindowIds[stepId] then error("Client window step identifiers must be unique") end
+        state.ClientWindowIds[stepId] = true
+        state.ClientWindowSequence = (state.ClientWindowSequence or 0) + 1
+        local request = {}
+        for key, value in pairs(options) do request[key] = value end
+        request.runId, request.scenarioId, request.stepId = state.Command.runId, state.Command.scenarioId, stepId
+        request.sequence, request.actorUuid = state.ClientWindowSequence, host
+        request.deadline = math.min(epochMilliseconds() + timeout, state.Command.expiresAtEpochMs - 5000)
+        request.timeoutMs = nil
+        return Mods.BG3InGameHarness.ClientWindows.Ask(self, kind, request,
+            function() return activeRun == state and not state.Completed and not state.Finalizing end, ready)
+    end
+
     function context:RequestTestSave()
         if state.Completed or state.Finalizing then
             return false, "scenario-completed"
@@ -2176,6 +2203,13 @@ local function answerReuse(nextArm, finishedArm, refused)
     end
     if loadedWorld.Unsettled ~= nil then
         answer(loadedWorld.Unsettled)
+        return
+    end
+    -- Nothing that the server can compare tells of a window on the screen of the player.
+    local windows = Mods.BG3InGameHarness.ClientWindows
+    local open = windows ~= nil and windows.Left() or nil
+    if open ~= nil then
+        answer(open)
         return
     end
     local started, failure = pcall(function()

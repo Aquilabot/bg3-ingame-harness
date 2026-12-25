@@ -37,10 +37,12 @@ local function translate(handle)
     return nil
 end
 
--- BG3 gives some texts as their handle and some already translated.
+-- BG3 gives some texts as their handle and some already translated. The text of a box that a script
+-- opened has a handle of the running game, which Ext.Loca resolves as well.
+local RUNTIME_PATTERN = "^ResStr_%d+$"
 local function describeText(value)
     if type(value) ~= "string" or value == "" then return nil end
-    if value:match(HANDLE_PATTERN) then return { handle = value, text = (translate(value) or ""):sub(1, MAX_TEXT) } end
+    if value:match(HANDLE_PATTERN) or value:match(RUNTIME_PATTERN) then return { handle = value, text = (translate(value) or ""):sub(1, MAX_TEXT) } end
     return { text = value:sub(1, MAX_TEXT) }
 end
 

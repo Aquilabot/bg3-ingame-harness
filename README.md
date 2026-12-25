@@ -16,7 +16,7 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 
 `example.runtime-smoke` passed inside BG3 on 2026-10-20 on the author's machine (Linux, Steam with Proton, Hyprland, headless display). Treat other setups as unsupported until someone tries them.
 
-`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe, the [intro wait](#the-intro-of-a-new-campaign) with `--fast-intro`, the [combat turn clock](#fights-one-turn-at-a-time) and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
+`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe, the [native windows](#native-windows), the [intro wait](#the-intro-of-a-new-campaign) with `--fast-intro`, the [combat turn clock](#fights-one-turn-at-a-time) and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
 
 ## Requirements
 
@@ -229,6 +229,7 @@ The context passed to `Run` offers:
 - `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
 - `WaitForIntro(actor, ready)`: in a new campaign, waits until its opening dialogues are over. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
 - `ProbeInterrupt(stepId, fixture, request, trigger, ready)`: see [Reactions](#reactions).
+- `DriveClientWindow(kind, stepId, options, ready)`: answers or reads a window of the game. See [Native windows](#native-windows).
 - `GetDeadlineEpochMs()`, `GetCreationPlan()` and, for character-creation scenarios with `create-test-fixture`, `RequestTestSave()`.
 
 `TestHarness.ExtendContext(function(context, run) ... end)` adds your own operations to every context. `run` exposes the validated `Command`, `IsActive()`, `OwnsFixture(fixture)` and `EpochMilliseconds()`. Extensions cannot replace the core methods. On the client, `Mods.BG3InGameHarness.ClientHarness.NewCampaignUI` and `.RuntimeUI` give extensions the same authorization checks the harness uses.
@@ -267,6 +268,31 @@ All actors must belong to the fixture, and the observer must be a player charact
 - `"Use"`: waits for the popup, but Script Extender cannot read the parameter of its reaction button, so a person has to press it before the deadline.
 
 Preferences and open windows are restored during cleanup. `Mods.BG3InGameHarness.InterruptPreferences` offers the same writes for actors your fixture owns (`Automatic`, `Prompted`, `Silence`, `Snapshot`). By default every `Interrupt_` ID counts as yours; set `InterruptPreferences.OwnInterruptPattern = "^Interrupt_MyMod_"` to have the probe refuse other IDs and report their windows as foreign.
+
+### Native windows
+
+`context:DriveClientWindow(kind, stepId, options, ready)` has the client of the host work one window of the game, in a runtime scenario that never saves. One step runs at a time and each `stepId` is used once per run. `ready(report, failure)` hears what the client read, and `failure` says why it did not get what was asked for. The scenario goes on in both cases and decides what that means. `timeoutMs` in the options is 60000 by default. The client also writes the whole report to the folder of the run.
+
+The run waits up to 6 s for the client to close its window before the cleanup. A window that may still be open refuses `--reuse-world` for the next scenario, which then reloads the save.
+
+#### Message boxes
+
+```lua
+Osi.OpenMessageBoxYesNo(Osi.GetHostCharacter(), "Drink the potion?")
+context:DriveClientWindow("message-box", "drink", { text = "Drink the potion?", answer = "yes" }, function(report, failure)
+    context:Assert("answered", failure == nil, "The box closed with Yes", "closed", failure or "closed")
+    context:Finish()
+end)
+```
+
+`text` is the exact text of the box (markup and spaces do not count) and `answer` is `"yes"` or `"no"`. In a box of `OpenMessageBoxChoice`, `"yes"` pressed the first button; `"no"` should press the second, which was not tried. A box with one button takes `"yes"`. The driver touches only the box with that text, because a button of another one could load, save or delete a game. It describes any other box in `report.other` and leaves it alone. When its own box does not close, it answers No and reports the failure. The file is `message-box-<stepId>.json`.
+
+| Measured in the private project | Result | Versions |
+| --- | --- | --- |
+| Boxes answered by running the command of the button | 12 of 12 closed, about 600 ms after the question | BG3 4.1.1.7854485 (Steam build 27290467), Script Extender 33.0.0.0 |
+| The same buttons by the logical inputs `UIAccept` and `UICancel` | 0 of 2: the box stayed open until the command closed it | the same |
+
+So the driver only runs the command and has no option for the keys. The wait of five polls of 100 ms before an answer is part of those 600 ms.
 
 ### Fights, one turn at a time
 

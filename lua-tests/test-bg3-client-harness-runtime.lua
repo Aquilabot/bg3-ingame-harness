@@ -205,15 +205,17 @@ do
             if path == "HarnessTargetLabel.lua" then return label end
             if path == "Client/InterruptDecisionDriver.lua" then return { Install = function(ui) decisionInstalled = ui == adapter end } end
             if path:match("^Client/Intro%a+Driver%.lua$") then return { Install = function(ui) installed[path] = ui end } end
+            if path == "Client/MessageBoxDriver.lua" then return { Install = function(ui) installed[path] = ui end } end
             error("Unexpected client bootstrap module: " .. tostring(path))
         end
     }
 
     dofile(BOOTSTRAP_PATH)
     assert(requiredPaths[1] == "Client/TestHarness.lua" and requiredPaths[2] == "HarnessTargetLabel.lua"
-        and #requiredPaths == 6, "Client bootstrap loaded unexpected modules")
+        and #requiredPaths == 7, "Client bootstrap loaded unexpected modules")
     assert(requiredPaths[3] == "Client/InterruptDecisionDriver.lua" and decisionInstalled,
         "Reaction popup driver must use the armed runtime adapter")
+    assert(installed["Client/MessageBoxDriver.lua"] == adapter, "A window driver must use the armed runtime adapter")
     assert(installed["Client/IntroSkipDriver.lua"] == loadedHarness.IntroUI
         and installed["Client/IntroWakeUpDriver.lua"] == loadedHarness.IntroUI
         and installed["Client/IntroLineSkipDriver.lua"] == loadedHarness.IntroLineSkipUI,

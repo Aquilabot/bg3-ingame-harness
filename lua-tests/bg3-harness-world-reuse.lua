@@ -451,6 +451,17 @@ for _, case in ipairs(ENDS) do
     end)
 end
 
+test("a window that the client left open refuses the world", function()
+    for _, left in ipairs({ false, "the client left the window of example.first open: message-box-not-closed" }) do
+        local env = createEnvironment()
+        Mods.BG3InGameHarness.ClientWindows = { Left = function() return left or nil end }
+        first(env)
+        ask(env, "run-2", 2, "run-1")
+        local reuse = answer(env, "run-2")
+        assert(reuse.status == (left and "refused" or "reused") and reuse.difference == (left or nil), tostring(reuse.difference))
+    end
+end)
+
 -- What a clean scenario leaves and the game can undo. `leave` changes the world, `text` is what
 -- the answer must name, `check` looks at the world that was handed on.
 local POTION, COINS = "88888888-8888-4888-8888-888888888888", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"

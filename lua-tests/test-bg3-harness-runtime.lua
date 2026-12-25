@@ -2723,6 +2723,36 @@ do
     assert(not pcall(context.ProbeInterrupt, context, "finished", fixture, request, function() end, function() end))
 end
 
+-- A client window step names its run, its host and its deadline by itself.
+do
+    local environment, context = checkpointEnvironment()
+    local asked = {}
+    Osi.GetHostCharacter = function() return "Human_Player_00000000-0000-0000-0000-00000000000A" end
+    Mods.BG3InGameHarness.ClientWindows = { Ask = function(owner, kind, request, active, ready)
+        assert(owner == context and active() and type(ready) == "function")
+        asked[#asked + 1] = { Kind = kind, Request = request, Active = active }
+    end }
+    local options = { text = "Proceed?", answer = "yes", timeoutMs = 2500, runId = "forged", sequence = 99, deadline = 999999, actorUuid = "forged" }
+    local function heard() end
+    context:DriveClientWindow("message-box", "first", options, heard)
+    context:DriveClientWindow("message-box", "second", { text = "Proceed?", answer = "no" }, heard)
+    local first, second = asked[1].Request, asked[2].Request
+    assert(first.runId == "run-checkpoints" and first.scenarioId == "example.runtime-mechanic" and first.stepId == "first" and first.sequence == 1)
+    assert(first.actorUuid == "00000000-0000-0000-0000-00000000000a" and first.text == "Proceed?" and first.answer == "yes" and first.timeoutMs == nil)
+    assert(first.deadline < second.deadline and second.deadline == 5000, "The step must leave five seconds for the cleanup: " .. second.deadline)
+    assert(second.sequence == 2 and options.runId == "forged", "The options of the scenario were changed")
+    for _, bad in ipairs({
+        function() context:DriveClientWindow("message-box", "first", options, heard) end,
+        function() context:DriveClientWindow("message-box", "../step", options, heard) end,
+        function() context:DriveClientWindow("message-box", "third", options) end,
+        function() context:DriveClientWindow("message-box", "third", nil, heard) end,
+        function() context:DriveClientWindow("message-box", "third", { timeoutMs = 0 }, heard) end
+    }) do assert(not pcall(bad), "A malformed client window step was sent") end
+    context:Finish()
+    assert(#asked == 2 and not asked[1].Active())
+    assert(not pcall(context.DriveClientWindow, context, "message-box", "late", options, heard), "A finished run drove a window")
+end
+
 -- Only an active new campaign names its avatar, by the canonical form of its id.
 for _, creation in ipairs({ true, false }) do
     local environment, context = createEnvironment(), nil

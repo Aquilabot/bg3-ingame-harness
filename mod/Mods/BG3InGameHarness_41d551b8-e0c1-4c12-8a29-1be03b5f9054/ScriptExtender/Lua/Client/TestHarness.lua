@@ -2593,6 +2593,8 @@ TestHarness.RuntimeUI = {
     Read = safeGetProperty,
     TypeName = typeName,
     Widgets = activeWidgets,
+    PageWidgets = pageWidgets,
+    FindContext = function(expectedType) return (findDataContext(expectedType)) end,
     -- Callers must first identify the live page opened by their authorized probe.
     CancelInput = injectRawEscape,
     Authorize = function(request)
