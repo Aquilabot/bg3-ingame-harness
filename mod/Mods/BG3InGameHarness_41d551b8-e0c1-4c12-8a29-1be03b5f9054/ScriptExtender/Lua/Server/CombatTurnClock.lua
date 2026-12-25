@@ -24,7 +24,8 @@ local BOUNDARY_MS, NPC_BOUNDARY_MS = 600, 200
 -- FindValidPosition and the floor differed by 0.34 m, so a height is looser than a place.
 local GROUND_TOLERANCE, GROUND_HEIGHT = 0.25, 1
 local UNBUDGETED = { ['terminal-error'] = true, ['cast-terminal-wait'] = true, ['cast-terminal-settled'] = true,
-    ['concentration-rejected'] = true, ['host-baseline-difference'] = true, ['npc-baseline-difference'] = true }
+    ['concentration-rejected'] = true, ['host-baseline-difference'] = true, ['npc-baseline-difference'] = true,
+    ['owned-summon-enrolled'] = true, ['owned-summon-built'] = true }
 local active
 local installed, registered = false, false
 local function renewedIds() return Mods.BG3InGameHarness.CombatHostStatuses.Renewed end
@@ -249,11 +250,14 @@ end
 -- cleanup each must be gone or no longer a player.
 -- OwnedSummon opts a two-actor clock into one host summon cast. ExpectSummon
 -- binds a current host token, prototype, template and ground point after both
--- initial turns. Only a new character in that host's SummonContainer with a
--- matching IsSummon.Summoner may become the third actor. UsingSpell must precede
--- its publication; the same action must finish with CastedSpell in six seconds.
--- The evidence waits until BG3 has built the creature (CreatureBuild.lua).
--- This does not admit concurrent turns: unrequested summon turn starts fail.
+-- initial turns. Only a new character whose IsSummon.Summoner is that host may
+-- become the third actor. UsingSpell must precede its publication; the same action
+-- must finish with CastedSpell in six seconds. The evidence waits until BG3 has
+-- built the creature (CreatureBuild.lua). BG3 puts it in the group of its summoner
+-- with one point less of initiative and opens its turn at once, beside the host's
+-- and before its EnteredCombat, and the user goes on to control it. That one start
+-- is admitted; its end belongs to the withdrawal, the only operation left after a
+-- summon.
 -- ExpectGroundCast(token, { Actor, Spell, Position, Tolerance }) admits one cast at a point
 -- of the ground by the actor of the current turn, Tolerance metres around it on the ground
 -- plane. Any other cast without an entity target still fails, and the consumer's activity
@@ -442,6 +446,12 @@ function Clock.Create(context, fixture, validators)
         end
         return { Position = position }
     end
+    -- The story lists the summon in the party in its first tick, and whether its IsSummon is there by
+    -- then is not measured. SummonEvidence still demands the link in time.
+    local function arriving(id)
+        local expected = s.Summon
+        return expected ~= nil and expected.Action ~= nil and expected.Actor == nil and uuid(Osi.GetTemplate(id)) == expected.Template
+    end
     local function actor(id, host, extra)
         need(Osi.Exists(id) == 1, 'actor disappeared')
         local e = need(Ext.Entity.Get(id), 'actor entity unavailable')
@@ -573,7 +583,7 @@ function Clock.Create(context, fixture, validators)
                 rows = rows + 1; need(rows <= 32, 'roster budget exceeded')
                 local member = need(uuid(row[1]), 'roster UUID unavailable'); need(not seen[member], 'duplicate roster member'); seen[member] = true
                 -- A declared owned ally never enters the host's structure.
-                if not allies[member] then
+                if not allies[member] and not arriving(member) then
                     local player = flag(Osi.IsPlayer(member), 'roster player'); players = players + player
                     v.Roster[#v.Roster + 1] = { Actor = member, Player = player, Party = flag(Osi.IsPartyMember(member, 1), 'roster party'), WithHost = flag(Osi.IsInPartyWith(member, id), 'party relation') }
                 end
@@ -879,15 +889,15 @@ function Clock.Create(context, fixture, validators)
         if not ok then diagnostic = { State = 'error', Complete = false, Message = tostring(diagnostic):sub(1,256) } end
         emit(who .. '-baseline-difference', diagnostic)
     end
+    -- The link is on the summon. In three runs the SummonContainer of the host never listed the creature,
+    -- although it was in the party and in the fight.
     local function characterSummons()
-        local entity = need(Ext.Entity.Get(s.Host), 'summon caster unavailable')
-        local rows = entity.SummonContainer and entity.SummonContainer.Characters or {}
-        local result, seen = {}, {}
-        for _, reference in pairs(rows) do
-            need(#result < 16, 'character summon budget exceeded')
-            local id = need(uuid(reference), 'character summon UUID unavailable')
-            need(not seen[id], 'duplicate character summon'); seen[id] = true
-            result[#result + 1] = id
+        local result = {}
+        for _, entity in pairs(need(Ext.Entity.GetAllEntitiesWithComponent('IsSummon'), 'summon enumeration unavailable')) do
+            local link, id = entity.IsSummon, uuid(entity)
+            if link and id and uuid(link.Summoner) == s.Host and Osi.IsCharacter(id) == 1 then
+                need(#result < 16, 'character summon budget exceeded'); result[#result + 1] = id
+            end
         end
         return result
     end
@@ -901,8 +911,6 @@ function Clock.Create(context, fixture, validators)
         end
         local id = candidates[1]
         need(expected.Action ~= nil and (expected.Actor ~= nil or not expected.Expired), 'summon published outside registered cast window')
-        local entity = need(Ext.Entity.Get(id), 'summon entity unavailable')
-        need(entity.IsSummon and uuid(entity.IsSummon.Summoner) == s.Host, 'summon owner does not match caster')
         need(uuid(Osi.GetTemplate(id)) == expected.Template, 'summon template differs')
         need(Osi.IsCharacter(id) == 1 and Osi.IsItem(id) == 0, 'summon is not a character')
         if expected.Actor then need(expected.Actor == id, 'owned summon identity changed'); return end
@@ -928,7 +936,16 @@ function Clock.Create(context, fixture, validators)
             and (member.Combat == 0 and member.Guid == nil or member.Combat == 1 and member.Guid == s.Combat),
             'summon combat identity or capability differs')
         s.ExtrasBefore[id], expected.Steady = snapshot, true
+        emit('owned-summon-built', { Snapshot = snapshot, Membership = member, HostControlled = Osi.IsControlled(s.Host) })
         return false
+    end
+    -- From its first turn on the user may control the summon or the host, whichever BG3 selects.
+    -- Both are the user's own, so neither reading is a change of the actors.
+    local function shareControl(v)
+        local id = s.Summon and s.Summon.Actor
+        if not id then return end
+        v.Host.Controlled = s.HostBefore.Controlled
+        if s.ExtrasBefore[id] and v.Extras[id] then v.Extras[id].Controlled = s.ExtrasBefore[id].Controlled end
     end
     local function capture(nativeStatusEvent)
         s.CaptureEvent = nativeStatusEvent
@@ -948,6 +965,7 @@ function Clock.Create(context, fixture, validators)
                 need(not v.ExtraCombat[id].IsInFTB, 'unexpected extra FTB')
             end
         end
+        shareControl(v)
         -- Only in the cleanup of a failed run: actor() refuses it before.
         local slain = s.NPCBefore and v.NPC.Health[1] == 0
         if s.NPCBefore and not slain then
@@ -983,6 +1001,9 @@ function Clock.Create(context, fixture, validators)
             if s.HostBefore and not same(v.Host, s.HostBefore) then difference('host', s.HostBefore, v.Host) end
             if s.NPCBefore and not same(preserved, s.NPCBefore) then difference('npc', s.NPCBefore, v.NPC) end
             local named = (s.HostBefore and changes('host', s.HostBefore, seen.Host) or '') .. (s.NPCBefore and changes('NPC', s.NPCBefore, seen.NPC) or '')
+            for _, id in ipairs(s.Extras) do
+                if s.ExtrasBefore[id] then named = named .. changes(s.Summon and 'summon' or 'extra', s.ExtrasBefore[id], seen.Extras[id]) end
+            end
             need(false, (accepted and 'actor validator did not return true' or tostring(result)) .. named)
         end
         for _, row in ipairs(v.Combats) do
@@ -999,7 +1020,9 @@ function Clock.Create(context, fixture, validators)
                         or fallen and fields.CanFight.Value == 0)
                 local item = fields.IsCharacter.Value == 0 and fields.IsItem.Value == 1 and fields.CanFight.Value == 0
                 local valid = readable and fields.CombatGuid.Value == row.Guid and (own and character or not own and item)
-                if not valid then
+                -- The classification of a summon is judged with its baseline.
+                local settling = s.Summon and s.Summon.Actor == id and not s.Summon.Steady
+                if not valid and not settling then
                     if (s.ForeignParticipantLogs or 0) < 2 then
                         s.ForeignParticipantLogs = (s.ForeignParticipantLogs or 0) + 1
                         local ok, diagnostic = pcall(foreignParticipantDiagnostic, v, row, id)
@@ -1359,8 +1382,8 @@ function Clock.Create(context, fixture, validators)
         elseif (who == s.NPC or s.Extra[who]) and who ~= s.WithdrawalActor then
             -- The withdrawn NPC's own turn opened by the engine, or a joined
             -- extra's: Start, then an optional End. It is never a requested
-            -- turn and cannot act.
-            local started = false
+            -- turn and cannot act. The turn of a summon is open since it was called.
+            local started = s.Summon ~= nil and who == s.Summon.Actor and s.Summon.Turn == true
             for _, event in ipairs(s.WithdrawalEvents) do
                 if event.Name == 'TurnStarted' and event.Actor == who and not event.SceneItem then started = true end
             end
@@ -1394,7 +1417,7 @@ function Clock.Create(context, fixture, validators)
         return true
     end
     s.Observe = function(name, who, guid, detail)
-        if name == 'EnteredCombat' and s.Summon then enrollSummon() end
+        if (name == 'EnteredCombat' or name == 'TurnStarted') and s.Summon then enrollSummon() end
         local isActor = owned(who)
         -- Facts, noted before anything below may refuse the event: the cleanup of a failed run reads them.
         if isActor or who and s.SceneItems[who] then
@@ -1512,6 +1535,10 @@ function Clock.Create(context, fixture, validators)
                 -- as it does for CanFight0 scene items. Any other start is late.
                 need((who == s.NPC or s.Extra[who]) and who ~= s.WithdrawalActor, 'late turn start')
                 withdrawalEvent(name, who, false)
+            elseif name == 'TurnStarted' and s.Summon and who == s.Summon.Actor then
+                need(not s.Summon.Turn and s.CurrentActor == s.Host and not s.Pending and uuid(Osi.CombatGetGuidFor(who)) == s.Combat,
+                    'summon turn repeated or outside the turn of its summoner')
+                s.Summon.Turn = true
             elseif name == 'TurnStarted' then
                 -- The next start may precede an extra's native end.
                 if s.First and not s.Handoff then nativeHandoff(s.CurrentActor, who) end
@@ -1718,7 +1745,14 @@ function Clock.Create(context, fixture, validators)
         error('Combat clock: ' .. reason .. changes('host', before, host))
     end
     context:DeferCheck('combat clock own NPC removed and host preserved', function()
-        local host, marked = actor(s.Host, true), false; structure(host, s.HostBefore, 'host')
+        local host, marked = actor(s.Host, true), false
+        -- The control comes back to the host some ticks after the summon that had it has left.
+        if s.Summon and s.Summon.Actor and host.Controlled ~= s.HostBefore.Controlled then
+            s.ControlAsked = s.ControlAsked or Ext.Timer.MonotonicTime()
+            need(Ext.Timer.MonotonicTime() - s.ControlAsked < RETURN_MS, 'the control did not come back to the host after its summon left')
+            return false
+        end
+        structure(host, s.HostBefore, 'host')
         -- The mark of the finished fight leaves the host some ticks later: the harness asks again.
         host, marked = unmarked(host, s.HostBefore)
         if marked then return false end

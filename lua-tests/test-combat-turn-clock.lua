@@ -266,6 +266,7 @@ local function run(o)
  end
  env.Ext={Entity={Get=function(id)if o.ReadEntity then o.ReadEntity(s,id)end;local a=type(id)=='table'and id or s.Actors[id];return a and a.Exists~=0 and a or nil end,
   HandleToUuid=function(v)return v.Uuid end,GetAllEntitiesWithComponent=function(name)
+   if name=='IsSummon'then local rows={};for _,a in pairs(s.Actors)do if a.IsSummon and a.Exists==1 then rows[#rows+1]=a end end;return rows end
    assert(name=='CombatState'or name=='FTBZone');if name=='FTBZone'then return {}end
    if o.PoolError then error('pool-read')end;return s.Pool and {s.Pool}or{}end},
   Timer={MonotonicTime=function()return s.Now end,WaitForRealtime=later,Cancel=function(id)s.Timers[id]=nil end},

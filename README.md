@@ -411,6 +411,8 @@ Harness.CombatHostStatuses.Renewed = { MYMOD_FEAT_SPELL = true } -- comes back w
 Harness.RuntimeFixture.GroundTargetSpellPattern = "^Target_MyMod_"
 ```
 
+Give the clock `OwnedSummon` when the host summons a creature in its turn. In three runs of the private project (BG3 4.1.1.7854485, Script Extender 33.0.0.0) BG3 put the summon in the party and in the initiative group of the host at once, with one point less of initiative, opened its turn beside that of the host and before its `EnteredCombat`, and gave it the control of the player. The clock takes all of this for normal. It finds the creature by its `IsSummon.Summoner`, because the `SummonContainer` of the host never listed it. `clock:SummonEvidence()` returns the summon once BG3 has built it, and `clock:Withdraw` is the only operation after that. The clock takes back its NPC and not the summon: before you create the clock, register `context:Defer(function() Osi.RemoveSummons(host, 0) end)`. How the summon leaves the fight has only run in the offline tests. A host that never rested after the tutorial still has the status `TUT_SUMMON_BLOCK`, and BG3 then refuses its Find Familiar with `CastSpellFailed` and action 0.
+
 What `PrepareActor` and `Boost` give the host is remembered as a loan, and the clock compares the host only once BG3 has published it. If your scenario lends something with an `Osi` call of its own, call `fixture:LendHost({ Boosts = boosts })` or `fixture:LendHost({ Passives = true })` before it.
 
 Times measured in the private project:
