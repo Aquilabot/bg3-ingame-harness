@@ -141,6 +141,13 @@ case('silences every reaction that would ask, also of the host, and restores the
     for index = #w.Defers, 1, -1 do w.Defers[index]() end
     assert(w.Preferences.Interrupt_EX_Test == 3 and w.Preferences.Interrupt_Other == nil and w.Preferences.Interrupt_Another_Late == nil)
 end)
+case('takes the interrupt of any mod until a suite narrows the pattern', function()
+    local w = world(3)
+    w.Helper = dofile(CORE)
+    for _, id in ipairs({ 'Interrupt_EX_Test', 'Interrupt_Other' }) do assert(w.Helper.Owned(id), id) end
+    for _, id in ipairs({ 'Target_Other', 'Interrupt_', 'Interrupt_Other;' }) do assert(not w.Helper.Owned(id), id) end
+    assert(w.Helper.Automatic(w.Context, 'owned', 'Interrupt_Other', function() return true end) == 2)
+end)
 case('refuses non-owned interrupt IDs', function()
     local w = world(3)
     assert(not pcall(w.Helper.Automatic, w.Context, 'owned', 'Interrupt_OtherMod', function() return true end))
