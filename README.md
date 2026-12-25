@@ -283,6 +283,19 @@ end)
 
 In BG3, `StatusRemoved` of the replaced row came 0 to 33 ms after `StatusApplied` of the new one. `Replaced` answered `true` in all 7 renewals and `false` in all 7 real ends that were heard.
 
+#### Dropping several items
+
+BG3 serves one `Osi.Drop` per creature at a time and forgets the others without an event: a creature told to drop both of its swords in one tick kept the second one in two runs out of two. With the queue below, both swords of the same scenario fell.
+
+```lua
+local ordered = Mods.BG3InGameHarness.OrderedDrops
+local drops = ordered.Create(ordered.Native())
+drops:Ask(sword, function(left) print("sword", left) end)
+drops:Ask(dagger)
+```
+
+Each item gets its next order after 1 s and is given up after 5 s with a warning. `drops:Empty(items, give, done)` lets go of everything that `items()` returns, and hands what will not fall to `give(item)`. `ordered.Native(paused)` takes a function that says whether a level is changing: BG3 answers then that nothing exists.
+
 ### Character-creation scenarios
 
 `"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class (`classUuid`), race, subrace and race passive (`racePassiveId`). For a race that offers several passives at once, use `racePassiveGroups` instead of `racePassiveId`: one or two entries such as `{ "capacity": 2, "passiveIds": ["MyMod_TraitA", "MyMod_TraitB"] }`, where `capacity` (1 to 9) is the number of picks of that selector and must equal the number of IDs. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. It closes the two tutorial questions that BG3 may open during creation. Any other message box is described in the error of the run and left alone. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
