@@ -2684,6 +2684,35 @@ for index, mutate in ipairs({
     assert(environment.TimerCount() == 0, "Invalid race passive groups armed the server: case " .. index)
 end
 print("Server race passive groups: 17 cases passed")
+-- Interrupt probes use the real context authorization boundary before the native adapter.
+do
+    local environment, context = checkpointEnvironment()
+    local fixture = context:CreateFixture()
+    local calls, captured = 0, nil
+    Mods.BG3InGameHarness.InterruptProbe = { Start = function(ctx, owned, request, active, trigger, ready)
+        assert(ctx == context and owned == fixture and active())
+        assert(type(trigger) == "function" and type(ready) == "function")
+        calls, captured = calls + 1, request
+    end }
+    local request = { observerUuid = "observer", sourceUuid = "source", targetUuid = "target", secondaryTargetUuid = "second-target",
+        interruptId = "Interrupt_EX_Test", decision = "Observe", timeoutMs = 8000,
+        runId = "forged", scenarioId = "forged", sequence = 999, deadline = 999999 }
+    assert(not pcall(context.ProbeInterrupt, context, "foreign", {}, request, function() end, function() end),
+        "A forged fixture reached the native adapter")
+    assert(calls == 0)
+    context:ProbeInterrupt("owned", fixture, request, function() end, function() end)
+    assert(calls == 1 and captured.runId == "run-checkpoints" and captured.scenarioId == "example.runtime-mechanic")
+    assert(captured.secondaryTargetUuid == "second-target", "Authorized secondary target was dropped before native validation")
+    assert(captured.sequence == 1 and captured.stepId == "owned" and captured.deadline == 5000,
+        "Native interrupt deadline must leave five seconds for cleanup")
+    assert(captured.expiresAt == 10000, "Cleanup declines need the command's own end")
+    assert(not pcall(context.ProbeInterrupt, context, "second", fixture, request, function() end, function() end),
+        "One run submitted two interrupt requests")
+    assert(calls == 1)
+    context:Finish()
+    assert(not pcall(context.ProbeInterrupt, context, "finished", fixture, request, function() end, function() end))
+end
+
 -- Only an active new campaign names its avatar, by the canonical form of its id.
 for _, creation in ipairs({ true, false }) do
     local environment, context = createEnvironment(), nil

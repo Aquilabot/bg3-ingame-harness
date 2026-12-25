@@ -16,7 +16,7 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 
 `example.runtime-smoke` passed inside BG3 on 2026-10-20 on the author's machine (Linux, Steam with Proton, Hyprland, headless display). Treat other setups as unsupported until someone tries them.
 
-`--reuse-world`, `--campaign-sessions`, `--probe-menu-return` and the message box handling come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
+`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling and the reaction probe come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
 
 ## Requirements
 
@@ -224,6 +224,7 @@ The context passed to `Run` offers:
 - `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
 - `OwnsActor(actor)` and `OwnedCharacters()`: what the fixtures of this run spawned.
 - `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
+- `ProbeInterrupt(stepId, fixture, request, trigger, ready)`: see [Reactions](#reactions).
 - `GetDeadlineEpochMs()`, `GetCreationPlan()` and, for character-creation scenarios with `create-test-fixture`, `RequestTestSave()`.
 
 `TestHarness.ExtendContext(function(context, run) ... end)` adds your own operations to every context. `run` exposes the validated `Command`, `IsActive()`, `OwnsFixture(fixture)` and `EpochMilliseconds()`. Extensions cannot replace the core methods. On the client, `Mods.BG3InGameHarness.ClientHarness.NewCampaignUI` and `.RuntimeUI` give extensions the same authorization checks the harness uses.
@@ -237,6 +238,31 @@ The context passed to `Run` offers:
 - `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.
 - While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the reason.
 - Cleanup waits until BG3 finished building every spawned character. Deleting one earlier closes the game.
+
+#### Reactions
+
+`ProbeInterrupt` runs `trigger` and follows the one reaction it must cause. Each run may use it once, in a runtime scenario:
+
+```lua
+context:ProbeInterrupt("parry", fixture, {
+    observerUuid = guard, sourceUuid = attacker, targetUuid = guard,
+    interruptId = "Interrupt_MyMod_Parry", decision = "Automatic", timeoutMs = 8000
+}, function()
+    fixture:CastSpell(attacker, "Target_MainHandAttack", guard)
+end, function(result)
+    context:Assert("parry-used", result.used, "BG3 used the reaction")
+    context:Finish()
+end)
+```
+
+All actors must belong to the fixture, and the observer must be a player character: spawn it and add it to the party. `decision` is one of:
+
+- `"Automatic"`: stores the reaction as enabled without asking, turns off the other reactions that would ask that character, and requires proof from BG3 that it executed: the used-interrupt component or the functors it ran. This is the one to use unattended.
+- `"Ignore"`: waits for the popup and declines it through the game's own command.
+- `"Observe"`: like `"Ignore"`, but a window that never opens is also a valid result (`result.absence`).
+- `"Use"`: waits for the popup, but Script Extender cannot read the parameter of its reaction button, so a person has to press it before the deadline.
+
+Preferences and open windows are restored during cleanup. `Mods.BG3InGameHarness.InterruptPreferences` offers the same writes for actors your fixture owns (`Automatic`, `Prompted`, `Silence`, `Snapshot`). By default every `Interrupt_` ID counts as yours; set `InterruptPreferences.OwnInterruptPattern = "^Interrupt_MyMod_"` to have the probe refuse other IDs and report their windows as foreign.
 
 ### Character-creation scenarios
 

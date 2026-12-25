@@ -195,20 +195,23 @@ do
     local requiredPaths = {}
     local adapter = {}
     local label = {}
-    local loadedHarness = { RuntimeUI = adapter }
+    local loadedHarness, decisionInstalled = { RuntimeUI = adapter }, false
     Mods = { BG3InGameHarness = {} }
     Ext = {
         Require = function(path)
             requiredPaths[#requiredPaths + 1] = path
             if path == "Client/TestHarness.lua" then return loadedHarness end
             if path == "HarnessTargetLabel.lua" then return label end
+            if path == "Client/InterruptDecisionDriver.lua" then return { Install = function(ui) decisionInstalled = ui == adapter end } end
             error("Unexpected client bootstrap module: " .. tostring(path))
         end
     }
 
     dofile(BOOTSTRAP_PATH)
     assert(requiredPaths[1] == "Client/TestHarness.lua" and requiredPaths[2] == "HarnessTargetLabel.lua"
-        and #requiredPaths == 2, "Client bootstrap loaded unexpected modules")
+        and #requiredPaths == 3, "Client bootstrap loaded unexpected modules")
+    assert(requiredPaths[3] == "Client/InterruptDecisionDriver.lua" and decisionInstalled,
+        "Reaction popup driver must use the armed runtime adapter")
     assert(adapter.TargetLabel == label, "Client bootstrap did not share the target label with the runtime adapter")
     assert(Mods.BG3InGameHarness.ClientHarness == loadedHarness, "Client bootstrap did not expose the client harness")
 end

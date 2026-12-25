@@ -1645,6 +1645,27 @@ local function createContext(state)
         return actors
     end
 
+    -- Runs `trigger` and follows the one reaction window, or the one automatic reaction, that it must
+    -- cause (Server/InterruptProbe.lua). One probe for each run; the actors must belong to `fixture`.
+    function context:ProbeInterrupt(stepId, fixture, request, trigger, ready)
+        if activeRun ~= state or state.Completed or state.Finalizing or state.InterruptProbeRequested
+            or state.Command.mode ~= "runtime" or state.Command.savePolicy ~= "never"
+            or state.RuntimeFixtures == nil or not state.RuntimeFixtures[fixture]
+            or type(request) ~= "table" or type(trigger) ~= "function" or type(ready) ~= "function"
+            or not isBoundedNonBlankString(stepId, 80) or not stepId:match("^[%w][%w_-]*$")
+            or self:GetDeadlineEpochMs() == nil then error("Interrupt probe requires one active owned runtime fixture") end
+        local timeout = request.timeoutMs or 8000
+        if not isPositiveInteger(timeout) or timeout > 30000 then error("Interrupt probe timeout must be 1..30000 ms") end
+        local data = {}
+        for _, key in ipairs({ "observerUuid", "sourceUuid", "targetUuid", "secondaryTargetUuid", "interruptId", "decision", "answerDelayMs" }) do data[key] = request[key] end
+        data.runId, data.scenarioId, data.stepId, data.sequence = state.Command.runId, state.Command.scenarioId, stepId, 1
+        data.deadline = math.min(epochMilliseconds() + timeout, state.Command.expiresAtEpochMs - 5000)
+        data.expiresAt = state.Command.expiresAtEpochMs
+        state.InterruptProbeRequested = true
+        return Mods.BG3InGameHarness.InterruptProbe.Start(self, fixture, data,
+            function() return activeRun == state and not state.Completed and not state.Finalizing end, trigger, ready)
+    end
+
     function context:RequestTestSave()
         if state.Completed or state.Finalizing then
             return false, "scenario-completed"

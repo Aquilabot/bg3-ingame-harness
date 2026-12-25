@@ -3,6 +3,8 @@ Mods.BG3InGameHarness.HarnessTargetLabel = Ext.Require("HarnessTargetLabel.lua")
 Mods.BG3InGameHarness.CreatureBuild = Ext.Require("Server/CreatureBuild.lua")
 Mods.BG3InGameHarness.CastRefusals = Ext.Require("Server/CastRefusals.lua")
 Mods.BG3InGameHarness.RuntimeFixture = Ext.Require("Server/RuntimeFixture.lua")
+Mods.BG3InGameHarness.InterruptPreferences = Ext.Require("Server/InterruptPreferences.lua")
+Mods.BG3InGameHarness.InterruptProbe = Ext.Require("Server/InterruptProbe.lua")
 -- Read only by a runtime session that asks to reuse its loaded world.
 Mods.BG3InGameHarness.WorldRestore = Ext.Require("Server/WorldRestore.lua")
 Mods.BG3InGameHarness.WorldBaseline = Ext.Require("Server/WorldBaseline.lua")
