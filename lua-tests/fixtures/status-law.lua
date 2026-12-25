@@ -33,7 +33,8 @@ function Law.New(options)
     end
     -- One application of `status` on `target` for `seconds` (0 instant, below 0 without end). Returns
     -- whether it acts, so that the double runs its functors, whether Osiris hears StatusApplied, and the
-    -- list of the rows that it ends, each with Status and Source.
+    -- list of the rows that it ends, each with Status and Source. A row that it ends in its own tick never
+    -- acts in the game, but the double already said that it did: the caller takes its effect back.
     function law:Acts(target, status, seconds, source)
         local kept, ended, acts, told = {}, {}, true, true
         local new = { Status = status, Seconds = seconds, Source = source, At = now(),
