@@ -1312,3 +1312,73 @@ describe("bg3:test CLI", () => {
     );
   });
 });
+
+describe("bg3:test --recover", () => {
+  function recoveryPlatform(recover?: () => Promise<string>) {
+    const output: string[] = [];
+    const calls: string[] = [];
+    const unexpected = (name: string) => async (): Promise<never> => {
+      calls.push(name);
+      throw new Error(`unexpected ${name}`);
+    };
+    const platform: Bg3TestPlatform = {
+      now: () => new Date("2026-10-24T12:00:00.000Z"),
+      runId: () => {
+        calls.push("runId");
+        return "run-unexpected";
+      },
+      armRun: unexpected("armRun"),
+      archiveRunArtifacts: unexpected("archiveRunArtifacts"),
+      writeCommand: unexpected("writeCommand"),
+      launchGame: unexpected("launchGame"),
+      waitForModLoad: unexpected("waitForModLoad"),
+      waitForSaveLoaded: unexpected("waitForSaveLoaded"),
+      readResult: unexpected("readResult"),
+      terminateGame: unexpected("terminateGame"),
+      cleanupRun: unexpected("cleanupRun"),
+      ...(recover === undefined ? {} : {
+        recoverSharedState: async () => {
+          calls.push("recoverSharedState");
+          return recover();
+        },
+      }),
+      writeOutput: (line) => output.push(line),
+    };
+    return { platform, output, calls };
+  }
+
+  it("recovers shared state without arming or launching and exits 0", async () => {
+    const { platform, output, calls } = recoveryPlatform(async () => "Recovered expired BG3 run run-old; shared state is restored");
+    await expect(runBg3Test(["--recover"], platform, testCatalog)).resolves.toBe(0);
+    expect(calls).toEqual(["recoverSharedState"]);
+    expect(output).toEqual(["PASS recover: Recovered expired BG3 run run-old; shared state is restored"]);
+  });
+
+  it("reports a refused recovery and exits non-zero", async () => {
+    const { platform, output, calls } = recoveryPlatform(async () => {
+      throw new Error("1 .lsv identities changed during expired pending Steam launch: created:Cloud__AutoSave_0");
+    });
+    await expect(runBg3Test(["--recover"], platform, testCatalog)).resolves.toBe(1);
+    expect(calls).toEqual(["recoverSharedState"]);
+    expect(output).toEqual([
+      "ERROR recover-failed: 1 .lsv identities changed during expired pending Steam launch: created:Cloud__AutoSave_0",
+    ]);
+  });
+
+  it.each([
+    [["--recover", "--scenario", "core.runtime-smoke"]],
+    [["--scenario", "core.runtime-smoke", "--recover"]],
+  ])("refuses to combine recovery with a scenario: %j", async (arguments_) => {
+    const { platform, output, calls } = recoveryPlatform(async () => "unexpected");
+    await expect(runBg3Test(arguments_, platform, testCatalog)).resolves.toBe(2);
+    expect(calls).toEqual([]);
+    expect(output).toEqual(["ERROR invalid-arguments: --recover takes no other arguments"]);
+  });
+
+  it("fails when the platform cannot recover", async () => {
+    const { platform, output, calls } = recoveryPlatform();
+    await expect(runBg3Test(["--recover"], platform, testCatalog)).resolves.toBe(1);
+    expect(calls).toEqual([]);
+    expect(output).toEqual(["ERROR recover-failed: BG3 platform cannot recover shared state"]);
+  });
+});

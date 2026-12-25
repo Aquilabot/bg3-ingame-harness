@@ -21,6 +21,9 @@ local MAX_CHECKPOINT_FIELDS = 32
 local MAX_CHECKPOINT_STRING = 512
 local MAX_CHECKPOINT_BYTES = 32768
 local NEW_CAMPAIGN_SAVE_ID = "__new_campaign__"
+local MAX_SESSION_POSITION = 256
+local SESSION_RELOAD_POLL_MS = 250
+local SESSION_RELOAD_WATCH_MS = 180000
 
 local scenarios = {}
 local activeRun = nil
@@ -29,6 +32,8 @@ local armedRunId = nil
 local TestHarness = {}
 local contextExtensions = {}
 local finishRun
+local startSessionReloadWatch
+local sessionReloadWatching = false
 
 -- ClockEpoch counts whole seconds; these timestamps only place a run inside its window.
 local function epochMilliseconds()
@@ -216,6 +221,39 @@ local function hasAllowedSavePolicy(mode, savePolicy)
         and (savePolicy == "create-test-fixture" or savePolicy == "discard-campaign")
 end
 
+local SESSION_KEYS = {
+    sessionId = true,
+    position = true,
+    launchRunId = true,
+    previousRunId = true
+}
+
+-- A session runs several runtime scenarios in one launch and reloads the
+-- fixture save in game before each one after the first. Position 1 is the
+-- launch run; every later position names the run it follows.
+local function validateSessionTarget(arm)
+    local session = arm.session
+    if session == nil then
+        return true
+    end
+    if type(session) ~= "table"
+        or not hasOnlyKeys(session, SESSION_KEYS)
+        or arm.mode ~= "runtime"
+        or arm.savePolicy ~= "never"
+        or not isSafeRunId(session.sessionId)
+        or not isSafeRunId(session.launchRunId)
+        or not isPositiveInteger(session.position)
+        or session.position > MAX_SESSION_POSITION then
+        return false
+    end
+    if session.position == 1 then
+        return session.launchRunId == arm.runId and session.previousRunId == nil
+    end
+    return isSafeRunId(session.previousRunId)
+        and session.previousRunId ~= arm.runId
+        and session.launchRunId ~= arm.runId
+end
+
 local function validateArm(arm)
     return type(arm) == "table"
         and arm.schemaVersion == PROTOCOL_VERSION
@@ -229,6 +267,7 @@ local function validateArm(arm)
         and validateRequiredAssertionIds(arm.requiredAssertionIds)
         and arm.expiresAtEpochMs > arm.createdAtEpochMs
         and arm.expiresAtEpochMs - arm.createdAtEpochMs == arm.timeoutMs
+        and validateSessionTarget(arm)
 end
 
 local function validateCommand(command, arm)
@@ -618,6 +657,9 @@ local function persistFinalResult(state, status, errorValue)
         end
         if activeRun == state then
             activeRun = nil
+        end
+        if persisted and state.Arm.session ~= nil then
+            startSessionReloadWatch(state.Arm)
         end
     end)
 end
@@ -1723,6 +1765,181 @@ local function waitForCommand(arm)
     Ext.Timer.WaitForRealtime(COMMAND_POLL_MS, poll)
 end
 
+local function clampToArm(arm, value)
+    return math.max(arm.createdAtEpochMs, math.min(value, arm.expiresAtEpochMs))
+end
+
+-- The next arm continues the finished run's session only when it names the
+-- finished run as its predecessor, one position later, on the same fixture.
+local function continuesSession(nextArm, finishedArm)
+    if not validateArm(nextArm) or type(nextArm.session) ~= "table" then
+        return false
+    end
+    local nextSession = nextArm.session
+    local finishedSession = finishedArm.session
+    return nextArm.runId ~= finishedArm.runId
+        and nextArm.mode == "runtime"
+        and nextArm.savePolicy == "never"
+        and nextArm.saveId == finishedArm.saveId
+        and nextSession.sessionId == finishedSession.sessionId
+        and nextSession.launchRunId == finishedSession.launchRunId
+        and nextSession.position == finishedSession.position + 1
+        and nextSession.previousRunId == finishedArm.runId
+end
+
+local function validReloadRequest(request, nextArm, finishedArm, now)
+    return type(request) == "table"
+        and request.schemaVersion == PROTOCOL_VERSION
+        and request.runId == nextArm.runId
+        and request.scenarioId == nextArm.scenarioId
+        and request.sessionId == nextArm.session.sessionId
+        and request.previousRunId == finishedArm.runId
+        and request.saveId == nextArm.saveId
+        and isNonNegativeInteger(request.requestedAtEpochMs)
+        and request.requestedAtEpochMs >= nextArm.createdAtEpochMs
+        and request.requestedAtEpochMs < nextArm.expiresAtEpochMs
+        and now < nextArm.expiresAtEpochMs
+end
+
+local function writeReloadError(nextArm, code, message)
+    writeProtocolArtifactWithRetry(
+        runPath(nextArm.runId, "reload-error.json"),
+        {
+            schemaVersion = PROTOCOL_VERSION,
+            runId = nextArm.runId,
+            scenarioId = nextArm.scenarioId,
+            status = "error",
+            error = {
+                code = code,
+                message = truncateString(message, MAX_MESSAGE_LENGTH)
+            }
+        },
+        "session reload error for " .. nextArm.runId,
+        function() end
+    )
+end
+
+-- The only place the harness changes which save is loaded. Osiris declares
+-- call LoadGame((STRING)_Savegame); protect lookup and invocation together.
+local function requestFixtureReload(saveId)
+    return pcall(function()
+        Osi.LoadGame(saveId)
+    end)
+end
+
+-- After a session run's result is persisted, its server state waits for the
+-- runner to arm the next run and request the reload, then acknowledges and
+-- reloads the exact fixture. Reloading destroys this Lua state. It never
+-- reloads for an arm that does not continue its own session.
+startSessionReloadWatch = function(finishedArm)
+    if finishedArm.session == nil or sessionReloadWatching then
+        return
+    end
+    sessionReloadWatching = true
+    local deadline = epochMilliseconds() + SESSION_RELOAD_WATCH_MS
+    local poll
+    local function schedule()
+        local scheduled = pcall(Ext.Timer.WaitForRealtime, SESSION_RELOAD_POLL_MS, poll)
+        if not scheduled then
+            sessionReloadWatching = false
+        end
+    end
+    poll = function()
+        local now = epochMilliseconds()
+        if activeRun ~= nil or now >= deadline then
+            sessionReloadWatching = false
+            return
+        end
+        local nextArm, armError = loadJson(ARM_PATH)
+        if armError == "missing"
+            or (armError == nil and type(nextArm) == "table" and nextArm.runId == finishedArm.runId) then
+            schedule()
+            return
+        end
+        if armError ~= nil or not continuesSession(nextArm, finishedArm) then
+            -- Another arm took over the channel: this state never reloads.
+            sessionReloadWatching = false
+            return
+        end
+        local request, requestError = loadJson(runPath(nextArm.runId, "reload-request.json"))
+        if requestError == "missing" then
+            schedule()
+            return
+        end
+        if requestError ~= nil or not validReloadRequest(request, nextArm, finishedArm, now) then
+            writeReloadError(nextArm, "invalid-reload-request", "Reload request does not match the next session arm")
+            return
+        end
+        local guardOk, guardError = requireAutoSaveSuppressed()
+        if not guardOk then
+            writeReloadError(nextArm, "autosave-guard-lost", guardError)
+            return
+        end
+        writeProtocolArtifactWithRetry(
+            runPath(nextArm.runId, "reload-requested.json"),
+            {
+                schemaVersion = PROTOCOL_VERSION,
+                runId = nextArm.runId,
+                scenarioId = nextArm.scenarioId,
+                sessionId = nextArm.session.sessionId,
+                previousRunId = finishedArm.runId,
+                saveId = nextArm.saveId,
+                status = "reloading",
+                acknowledgedAtEpochMs = clampToArm(nextArm, epochMilliseconds())
+            },
+            "session reload acknowledgement for " .. nextArm.runId,
+            function(persisted)
+                if not persisted then
+                    writeReloadError(nextArm, "reload-ack-write-failed", "Could not persist the reload acknowledgement")
+                    return
+                end
+                local currentArm = loadJson(ARM_PATH)
+                if type(currentArm) ~= "table" or currentArm.runId ~= nextArm.runId then
+                    writeReloadError(nextArm, "reload-arm-changed", "The armed run changed before the reload")
+                    return
+                end
+                local called, callError = requestFixtureReload(nextArm.saveId)
+                if not called then
+                    writeReloadError(nextArm, "reload-call-failed", "Osiris LoadGame failed: " .. tostring(callError))
+                end
+            end
+        )
+    end
+    schedule()
+end
+
+local function runArtifactExists(runId, fileName)
+    return Ext.IO.LoadFile(runPath(runId, fileName)) ~= nil
+end
+
+-- A session run starts in a fresh server state. A state recreated after the
+-- run started never runs it again, and a later position needs the
+-- acknowledgement the previous state wrote right before it reloaded.
+local function admitSessionRun(arm)
+    if runArtifactExists(arm.runId, "result.json") then
+        return false, nil, nil
+    end
+    if runArtifactExists(arm.runId, "server-ready.json")
+        or runArtifactExists(arm.runId, "server-finalizing.json") then
+        return false, "session-state-lost", "The server Lua state was recreated after this session run started"
+    end
+    if arm.session.position == 1 then
+        return true, nil, nil
+    end
+    local ack = loadJson(runPath(arm.runId, "reload-requested.json"))
+    if type(ack) ~= "table"
+        or ack.schemaVersion ~= PROTOCOL_VERSION
+        or ack.runId ~= arm.runId
+        or ack.scenarioId ~= arm.scenarioId
+        or ack.sessionId ~= arm.session.sessionId
+        or ack.previousRunId ~= arm.session.previousRunId
+        or ack.saveId ~= arm.saveId
+        or ack.status ~= "reloading" then
+        return false, "session-reload-unverified", "No acknowledged in-game reload admits this session run"
+    end
+    return true, nil, nil
+end
+
 -- Registers function(context, run) called for every scenario context. Use it to
 -- add operations such as client probes; it cannot replace the core methods.
 function TestHarness.ExtendContext(extend)
@@ -1778,6 +1995,16 @@ Ext.Events.SessionLoaded:Subscribe(function()
     end
     if armedRunId ~= nil then
         return
+    end
+    if arm.session ~= nil then
+        local admitted, code, message = admitSessionRun(arm)
+        if not admitted then
+            armedRunId = arm.runId
+            if code ~= nil then
+                errorResult(arm, code, message)
+            end
+            return
+        end
     end
 
     armedRunId = arm.runId

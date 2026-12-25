@@ -53,6 +53,20 @@ describe("harness config", () => {
     expect(config.steamRoot).toBe("/from/env");
   });
 
+  it("resolves the Steamworks library from BG3_STEAM_API_LIBRARY, then steamApiLibrary", () => {
+    const configured = minimal({ steamApiLibrary: "/from/config/libsteam_api.so" });
+    expect(parseHarnessConfig(configured, "/work").steamApiLibrary).toBe("/from/config/libsteam_api.so");
+    expect(parseHarnessConfig(configured, "/work", { BG3_STEAM_API_LIBRARY: "/from/env/libsteam_api.so" }).steamApiLibrary)
+      .toBe("/from/env/libsteam_api.so");
+    expect(parseHarnessConfig(configured, "/work", { BG3_STEAM_API_LIBRARY: "" }).steamApiLibrary)
+      .toBe("/from/config/libsteam_api.so");
+    expect(parseHarnessConfig(minimal(), "/work").steamApiLibrary).toBeUndefined();
+    expect(() => parseHarnessConfig(minimal({ steamApiLibrary: "relative/libsteam_api.so" }), "/work"))
+      .toThrow("steamApiLibrary must be an absolute path");
+    expect(() => parseHarnessConfig(minimal({ steamApiLibrary: 1 }), "/work"))
+      .toThrow("steamApiLibrary must be a string");
+  });
+
   it("keeps mod entries and compiles diagnostic patterns", () => {
     const config = parseHarnessConfig(minimal({
       mods: testModSettingsEntries,

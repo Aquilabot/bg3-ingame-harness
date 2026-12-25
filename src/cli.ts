@@ -23,6 +23,7 @@ try {
       modDiagnostics: config.modDiagnostics,
       workRoot: config.workRoot,
       ...(config.steamRoot === undefined ? {} : { steamRoot: config.steamRoot }),
+      ...(config.steamApiLibrary === undefined ? {} : { steamApiLibraryPath: config.steamApiLibrary }),
     }),
     catalog,
     abortController.signal,

@@ -21,6 +21,22 @@ interface Bg3TestWireTargetBase {
   requiredAssertionIds: readonly string[];
 }
 
+/**
+ * Places a runtime arm inside a session: one BG3 launch that runs several
+ * scenarios, reloading the fixture save in game before each one after the
+ * first. Position 1 is the launch run and owns every piece of shared state.
+ */
+export interface Bg3TestSessionTarget {
+  sessionId: string;
+  position: number;
+  launchRunId: string;
+  /** The run this one follows. Absent only at position 1. */
+  previousRunId?: string;
+}
+
+/** A session never holds more runs than this; the server refuses larger positions. */
+export const BG3_SESSION_MAX_POSITION = 256;
+
 type Bg3TestWireTarget =
   | {
       mode: "runtime";
@@ -37,7 +53,44 @@ type Bg3TestWireTarget =
     };
 
 export type Bg3TestCommand = Bg3TestWireTargetBase & Bg3TestWireTarget;
-export type Bg3TestArm = Bg3TestWireTargetBase & Bg3TestWireTarget;
+export type Bg3TestArm = Bg3TestWireTargetBase & Bg3TestWireTarget & {
+  /** Only on runtime arms that never save. */
+  session?: Bg3TestSessionTarget;
+};
+
+/**
+ * Written by the runner in the next run's channel once that run is armed. The
+ * server Lua state of the previous run answers it by reloading the fixture.
+ */
+export interface Bg3SessionReloadRequest {
+  schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
+  runId: string;
+  scenarioId: string;
+  sessionId: string;
+  previousRunId: string;
+  saveId: string;
+  requestedAtEpochMs: number;
+}
+
+/** Written by the previous run's server state right before it calls the reload. */
+export interface Bg3SessionReloadAck {
+  schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
+  runId: string;
+  scenarioId: string;
+  sessionId: string;
+  previousRunId: string;
+  saveId: string;
+  status: "reloading";
+  acknowledgedAtEpochMs: number;
+}
+
+export interface Bg3SessionReloadError {
+  schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
+  runId: string;
+  scenarioId: string;
+  status: "error";
+  error: Bg3TestError;
+}
 
 export interface Bg3TestAssertion {
   id: string;
@@ -786,5 +839,115 @@ export function parseBg3TestResult(
     ...(durationMs === undefined ? {} : { durationMs }),
     assertions,
     ...(resultError === undefined ? {} : { error: resultError }),
+  };
+}
+
+const SAFE_SESSION_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+/**
+ * Checks the session block of an arm against the arm itself. A session is
+ * runtime only, never saves, and chains each position to the one before it.
+ */
+export function validateBg3SessionTarget(arm: Bg3TestArm): void {
+  const session = arm.session;
+  if (session === undefined) return;
+  if (arm.mode !== "runtime" || arm.savePolicy !== "never") {
+    throw new Error("Only runtime arms that never save can join a session");
+  }
+  if (
+    !SAFE_SESSION_IDENTIFIER_PATTERN.test(session.sessionId) ||
+    !SAFE_SESSION_IDENTIFIER_PATTERN.test(session.launchRunId) ||
+    !Number.isSafeInteger(session.position) ||
+    session.position < 1 ||
+    session.position > BG3_SESSION_MAX_POSITION
+  ) {
+    throw new Error("Session target is invalid");
+  }
+  if (session.position === 1) {
+    if (session.launchRunId !== arm.runId || session.previousRunId !== undefined) {
+      throw new Error("The first session run must be its launch run");
+    }
+    return;
+  }
+  if (
+    session.previousRunId === undefined ||
+    !SAFE_SESSION_IDENTIFIER_PATTERN.test(session.previousRunId) ||
+    session.previousRunId === arm.runId ||
+    session.launchRunId === arm.runId
+  ) {
+    throw new Error("A later session run must follow another run of its launch");
+  }
+}
+
+export function parseBg3SessionReloadAck(
+  raw: string,
+  expected: ExpectedRunMessage & {
+    sessionId: string;
+    previousRunId: string;
+    saveId: string;
+  },
+): Bg3SessionReloadAck {
+  const label = "Session reload acknowledgement";
+  const value = parseStrictArtifact(raw, expected, label, [
+    "schemaVersion",
+    "runId",
+    "scenarioId",
+    "sessionId",
+    "previousRunId",
+    "saveId",
+    "status",
+    "acknowledgedAtEpochMs",
+  ]);
+  if (value.status !== "reloading") {
+    throw new Bg3TestProtocolError(`${label} status must be reloading`);
+  }
+  if (
+    value.sessionId !== expected.sessionId ||
+    value.previousRunId !== expected.previousRunId ||
+    value.saveId !== expected.saveId
+  ) {
+    throw new Bg3TestProtocolError(`${label} does not match the armed session run`);
+  }
+  return {
+    schemaVersion: BG3_TEST_PROTOCOL_VERSION,
+    runId: expected.runId,
+    scenarioId: expected.scenarioId,
+    sessionId: expected.sessionId,
+    previousRunId: expected.previousRunId,
+    saveId: expected.saveId,
+    status: "reloading",
+    acknowledgedAtEpochMs: requireArtifactTimestamp(
+      value,
+      "acknowledgedAtEpochMs",
+      label,
+      expected,
+    ),
+  };
+}
+
+export function parseBg3SessionReloadError(
+  raw: string,
+  expected: ExpectedRunMessage,
+): Bg3SessionReloadError {
+  const label = "Session reload error";
+  const value = parseStrictArtifact(raw, expected, label, [
+    "schemaVersion",
+    "runId",
+    "scenarioId",
+    "status",
+    "error",
+  ]);
+  if (value.status !== "error" || !isRecord(value.error)) {
+    throw new Bg3TestProtocolError(`${label} requires structured error details`);
+  }
+  return {
+    schemaVersion: BG3_TEST_PROTOCOL_VERSION,
+    runId: expected.runId,
+    scenarioId: expected.scenarioId,
+    status: "error",
+    error: {
+      code: requireString(value.error, "code", 100),
+      message: requireString(value.error, "message", 4_000),
+    },
   };
 }

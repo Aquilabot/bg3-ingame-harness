@@ -71,6 +71,8 @@ async function listLogs(roots: LogRoot[]): Promise<LogFile[]> {
 export interface Bg3EngineLogArchive {
   archive(destination: string): Promise<void>;
   assertNoCrash(): Promise<void>;
+  /** Name of a non-empty crash dump written during this launch, without waiting for it to settle. */
+  crashObserved(): Promise<string | undefined>;
 }
 
 /** Captures this launch's new logs and changed, fixed-name diagnostics. */
@@ -121,6 +123,9 @@ export async function prepareBg3EngineLogArchive(
           ? `BG3 launch produced an empty crash dump marker; native crash unconfirmed: ${crash.name}`
           : `BG3 crashed during this launch: ${crash.name}`);
       }
+    },
+    async crashObserved() {
+      return (await listLogs(roots.filter(isCrash))).find((file) => belongsToLaunch(file) && file.bytes > 0)?.name;
     },
     async archive(destination) {
       const evidence: { file: string; sha256: string; bytes: number }[] = [];

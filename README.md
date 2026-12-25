@@ -21,7 +21,7 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 - Baldur's Gate 3, Patch 8, installed through Steam (app 1086940).
 - [BG3 Script Extender](https://github.com/Norbyte/bg3se) v32 or later.
 - Linux with Steam and Proton. Paths default to `~/.local/share/Steam`; set `BG3_HARNESS_STEAM_ROOT` or `steamRoot` in the config for another location.
-- A Steamworks redistributable `libsteam_api.so` (64-bit, exporting `SteamAPI_InitFlat`). Point `BG3_STEAM_API_LIBRARY` at it. The runner falls back to `<steamRoot>/steamrt64/libsteam_api.so`, which Steam stopped shipping in its October 2026 client update. The helper accepts ISteamUtils v010 or v011.
+- A Steamworks redistributable `libsteam_api.so` (64-bit, exporting `SteamAPI_InitFlat`). Point `BG3_STEAM_API_LIBRARY` or `steamApiLibrary` in the config at it; the environment variable wins. Only when neither is set does the runner fall back to `<steamRoot>/steamrt64/libsteam_api.so`, which Steam stopped shipping in its October 2026 client update. The helper accepts ISteamUtils v010 or v011. Keep the same path between a run and the recovery of that run: the Steam Cloud journal records it and refuses to restore through a different library.
 - A C++20 compiler (`c++` or `$CXX`) to build the small Steam Cloud helper on first use.
 - Node.js 24 or later and pnpm 12.6.0.
 - `lua` for the offline Lua tests (tested with Lua 5.5).
@@ -75,6 +75,8 @@ Scenarios are Lua functions that run in the game's server context. They make ass
    pnpm bg3:test --scenario example.runtime-smoke
    ```
 
+   Instead of the export, you can set `"steamApiLibrary": "/path/to/steamworks/redistributable/linux64/libsteam_api.so"` in `harness.config.json`.
+
    A passing run prints:
 
    ```text
@@ -85,6 +87,36 @@ Scenarios are Lua functions that run in the game's server context. They make ass
    ```
 
    If Steam is not running, the runner starts it with `steam -silent` and leaves it open afterwards. BG3 rewrites `PlayerProfiles/Public/config.lsf` when it exits; the settings stay the same but the file bytes change, so do not expect that one file to match a backup byte for byte.
+
+If a run was interrupted (the runner was killed, or it failed while restoring shared state), the next run recovers the expired lock before it launches BG3. To recover without launching anything, run:
+
+```bash
+pnpm bg3:test --recover
+```
+
+It performs the same recovery a new run would (expired lock, builtin bridge, `modsettings.lsx`, Steam Cloud), releases the lock and exits with `0`, or prints `ERROR recover-failed` and exits with `1`. It keeps every safety check: it still refuses while the lock is quarantined, while BG3 runs, or when a save changed since the interrupted launch. When the only changes are new save folders, the error says which of them also exist in Steam's local remote cache (`<steamRoot>/userdata/<account>/1086940/remote/_SAVE_Public/Savegames/Story`). Those are Steam Cloud copies that BG3 recreates at every launch, so running another scenario would not clear the refusal. Recovery mode never closes processes, so close a leftover `CrashReporter.exe` yourself.
+
+### Session batches
+
+To run several scenarios without paying a BG3 launch for each one:
+
+```bash
+pnpm bg3:test --scenarios example.runtime-smoke,example.runtime-smoke
+pnpm bg3:test --scenarios-file ids.txt [--display headless|visible] [--max-session-runs 20] \
+  [--continue-after-fail] [--relaunch-after-crash]
+```
+
+`--scenarios-file` reads one ID per line and ignores blank lines and `#` comments. Repeated IDs run again, each as its own run. Unknown IDs or flags (including `--save`) exit with `2` before anything is touched.
+
+- **Grouping.** Runtime scenarios are grouped by fixture (ID, save ID, LSV hash and required mods), in order of first appearance, into sessions of at most `--max-session-runs` (default 20, at most 256). Each session is one BG3 launch. Character-creation scenarios and native pointer scenarios keep one launch each, through the same path as `--scenario`.
+- **Isolation.** Every run has its own run ID, arm, command, channel, cleanup barrier and assertions. Before each run after the first, the server Lua state of the previous run reloads the exact fixture save in game with the Osiris call `LoadGame`. The reload discards the world and both Script Extender Lua states; the startup bridge runs again in the new client state and suppresses autosave for the new run. A run starts only after the runner sees exactly one more `Load savegame request` for the fixture, and no other save, in the network log of this launch, and that load reaching a running client.
+- **What is still shared.** The BG3 process and its engine caches, the loaded mod list (written once per launch), the run lock, the disabled Steam Cloud transaction, the display rule and the engine logs. The launch run owns all of them and the session restores them once, after it closes BG3.
+- **Ending.** The first scenario that fails or errors, a crash, a reload that cannot be verified or an interruption ends the session: the runner closes the BG3 it launched, archives the last run with the launch evidence, restores shared state and stops the batch. Every scenario that did not start is printed as `NOT-RUN`. The exit code is `0` only when every scenario passed (`130` after an interruption).
+- **Triage lists.** With `--continue-after-fail`, a scenario that ends in `FAIL`, or in an error the scenario raised (for example `scenario-error` or `scenario-timeout`), does not end the session: its result is written after its cleanup, and the next position reloads the fixture as usual, after the runner checks again that the owned BG3 is alive with no crash dump. Errors the harness writes about itself (cleanup barrier errors, autosave guard, session, reload, producer and save-protocol errors), a crash, a missing or invalid result, an unverified reload and an interruption still end the session.
+- **Relaunch.** With `--relaunch-after-crash`, a session that ended early starts a new launch for the scenarios that never received a command, at most 3 times per batch. A run whose command was written keeps its result or error and is not run again. It never relaunches after an interruption, a finalization failure, a save change, or a load of any other save or an extra load.
+- **Evidence.** Each run is archived under `.cache/bg3-test-runs/<runId>/` with a `session.json` (session, position, launch run, previous run). Each session writes `.cache/bg3-test-sessions/<sessionId>.json`.
+
+Before arming each later run, the runner checks again that the owned BG3 is alive and alone, that no save changed since the launch, that the fixture `.lsv` still has its catalog hash and that the previous load completed. It extends the lock quarantine and the display rule watchdog under the same owner, writes the new arm, and only then writes the reload request. The old server state reloads only for the next arm of its own session (same session, launch run and save, one position later, naming it as the previous run), only after its own result is persisted and only while autosave is disabled. A recreated server state never runs a session run that already started.
 
 Run artifacts, including passing runs, are archived under `.cache/bg3-test-runs/<runId>/` with the new network, Gold and Script Extender logs, any crash dumps from that launch, and a manifest of sizes and SHA-256 hashes. `BG3_HARNESS_WORK_DIR` moves `.cache/`.
 
@@ -103,6 +135,7 @@ Run artifacts, including passing runs, are archived under `.cache/bg3-test-runs/
 | `scenarios` | Catalog entries, described below |
 | `harnessModUuid` | Override only if you repackage the harness mod under another UUID |
 | `steamRoot` | Steam root; `BG3_HARNESS_STEAM_ROOT` wins over it |
+| `steamApiLibrary` | Absolute path of the Steamworks `libsteam_api.so`; `BG3_STEAM_API_LIBRARY` wins over it, and `<steamRoot>/steamrt64/libsteam_api.so` is used only when both are unset |
 
 ## Writing a scenario
 
@@ -177,12 +210,12 @@ The client side that asks for pointer input (`RuntimeUI.ReportSpellPointer`) has
 
 ## Safety guarantees
 
-- **Disposable save only.** A runtime scenario loads one exact save ID from the allowlist. Before changing anything, and again right before launching, the runner checks that the save folder holds a single non-empty `.lsv` whose SHA-256 matches the catalog, and refuses protected saves.
+- **Disposable save only.** A runtime scenario loads one exact save ID from the allowlist. Before changing anything, and again right before launching, the runner checks that the save folder holds a single non-empty `.lsv` whose SHA-256 matches the catalog, and refuses protected saves. In a session the hash is checked again before every in-game reload, and the reload names that same save ID.
 - **Never saves over your saves.** Runtime scenarios must use `savePolicy: "never"`; the harness suppresses autosave and refuses save requests. The runner snapshots every save before launch and fails the run if any existing save changes. A creation scenario may add exactly one new save, and only after all its assertions pass.
 - **Mod configuration restored byte for byte.** `modsettings.lsx` and `ScriptExtenderSettings.json` are replaced for the run and restored from the exact original bytes afterwards. If another program changed either file meanwhile, the runner fails instead of overwriting it.
 - **Steam Cloud left as it was.** Cloud sync for BG3 is disabled through a journal before launch and restored afterwards, including after a crashed run.
 - **Run lock.** One run at a time, guarded by `flock` on a stable file. Abandoned locks are recovered only after strict age and identity checks.
-- **Only its own process.** The runner records the PID and start time of the BG3 it launched and only ever terminates that process. It refuses to start if another BG3 is running.
+- **Only its own process.** The runner records the PID and start time of the BG3 it launched and only ever terminates that process. It refuses to start if another BG3 is running. The one exception is Script Extender's `CrashReporter.exe` after a crash dump from that launch: it keeps the Steam AppID session open, so the runner closes it, but only when it descends from the Steam `reaper` recorded above that BG3 while it was alive and started after it.
 - **Crash marker.** BG3 can leave an empty `ModCrashSanityCheck` folder after an unclean exit, which disables mods on the next start. The runner removes only that exact empty directory and refuses anything else.
 
 ## Development

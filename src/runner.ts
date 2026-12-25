@@ -10,7 +10,10 @@ import {
   parseBg3TestResult,
   type Bg3TestArm,
   type Bg3TestCommand,
+  type Bg3TestResult,
 } from "./protocol.js";
+import { describeBg3TestError } from "./errors.js";
+import { isBg3SessionBatchRequest, runBg3TestSessions } from "./session-runner.js";
 import {
   isBg3CreationSavePolicy,
   scenarioMode,
@@ -35,7 +38,7 @@ export function bg3DisplayFromArguments(arguments_: readonly string[], defaultDi
   return value;
 }
 
-function interruptionMessage(signal: AbortSignal): string {
+export function interruptionMessage(signal: AbortSignal): string {
   return typeof signal.reason === "string" && signal.reason !== ""
     ? `BG3 test interrupted by ${signal.reason}`
     : "BG3 test interrupted";
@@ -47,7 +50,7 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-function assertionDetails(assertion: {
+export function assertionDetails(assertion: {
   expected?: string;
   actual?: string;
 }): string {
@@ -60,6 +63,61 @@ function assertionDetails(assertion: {
       : `actual ${JSON.stringify(assertion.actual)}`,
   ].filter((value): value is string => value !== undefined);
   return values.length === 0 ? "" : ` (${values.join(", ")})`;
+}
+
+/**
+ * Parses a result, prints its assertion, error and time lines, and returns it.
+ * Returns undefined after printing why the result cannot be accepted.
+ */
+export function reportBg3Result(
+  platform: Pick<Bg3TestPlatform, "writeOutput">,
+  scenario: Bg3TestScenario,
+  raw: string,
+  arm: Pick<Bg3TestArm, "runId" | "createdAtEpochMs" | "expiresAtEpochMs">,
+): Bg3TestResult | undefined {
+  let result: Bg3TestResult;
+  try {
+    result = parseBg3TestResult(raw, {
+      runId: arm.runId,
+      scenarioId: scenario.id,
+      createdAtEpochMs: arm.createdAtEpochMs,
+      expiresAtEpochMs: arm.expiresAtEpochMs,
+    });
+  } catch (error) {
+    if (error instanceof Bg3TestProtocolError) {
+      platform.writeOutput(`ERROR invalid-result: ${error.message}`);
+      return undefined;
+    }
+    throw error;
+  }
+
+  if (result.status === "passed") {
+    const assertionIds = new Set(
+      result.assertions.map((assertion) => assertion.id),
+    );
+    const missingAssertionIds = scenario.requiredAssertionIds.filter(
+      (assertionId) => !assertionIds.has(assertionId),
+    );
+    if (missingAssertionIds.length > 0) {
+      platform.writeOutput(
+        `ERROR invalid-result: Passing result is missing required assertions: ${missingAssertionIds.join(", ")}`,
+      );
+      return undefined;
+    }
+  }
+
+  for (const assertion of result.assertions) {
+    platform.writeOutput(
+      `${assertion.passed ? "PASS" : "FAIL"} ${assertion.id}: ${assertion.message}${assertionDetails(assertion)}`,
+    );
+  }
+  if (result.error !== undefined) {
+    platform.writeOutput(`ERROR ${result.error.code}: ${result.error.message}`);
+  }
+  platform.writeOutput(
+    `TIME ${scenario.id}: ${result.durationMs ?? result.completedAtEpochMs - result.startedAtEpochMs} ms`,
+  );
+  return result;
 }
 
 function scenarioFromArguments(
@@ -78,7 +136,7 @@ function scenarioFromArguments(
   return scenario;
 }
 
-function wireTarget(scenario: Bg3TestScenario) {
+export function wireTarget(scenario: Bg3TestScenario) {
   if (scenario.launch.kind === "runtime") {
     if (scenario.savePolicy !== "never") {
       throw new Error(`Runtime scenario ${scenario.id} has an unsafe save policy`);
@@ -124,12 +182,45 @@ function throwFinalizationErrors(
   }
 }
 
+async function recoverBg3SharedState(
+  arguments_: readonly string[],
+  platform: Bg3TestPlatform,
+  signal?: AbortSignal,
+): Promise<number> {
+  if (arguments_.length !== 1) {
+    platform.writeOutput("ERROR invalid-arguments: --recover takes no other arguments");
+    return 2;
+  }
+  if (signal?.aborted === true) {
+    platform.writeOutput(`ERROR interrupted: ${interruptionMessage(signal)}`);
+    return 130;
+  }
+  if (platform.recoverSharedState === undefined) {
+    platform.writeOutput("ERROR recover-failed: BG3 platform cannot recover shared state");
+    return 1;
+  }
+  try {
+    platform.writeOutput(`PASS recover: ${await platform.recoverSharedState()}`);
+    return 0;
+  } catch (error) {
+    platform.writeOutput(`ERROR recover-failed: ${describeBg3TestError(error)}`);
+    return 1;
+  }
+}
+
 export async function runBg3Test(
   arguments_: readonly string[],
   platform: Bg3TestPlatform,
   catalog: Bg3TestScenarioCatalog,
   signal?: AbortSignal,
 ): Promise<number> {
+  // Recovery only: no scenario, no arm, no launch.
+  if (arguments_.includes("--recover")) {
+    return recoverBg3SharedState(arguments_, platform, signal);
+  }
+  if (isBg3SessionBatchRequest(arguments_)) {
+    return runBg3TestSessions(arguments_, platform, catalog, signal);
+  }
   let scenario: Bg3TestScenario;
   try {
     scenario = scenarioFromArguments(arguments_, catalog);
@@ -311,17 +402,9 @@ export async function runBg3Test(
       resultTimeoutMs = commandTimeoutMs;
     }
 
-    let result;
+    let rawResult: string;
     try {
-      result = parseBg3TestResult(
-        await platform.readResult(runId, resultTimeoutMs),
-        {
-          runId,
-          scenarioId: scenario.id,
-          createdAtEpochMs: arm.createdAtEpochMs,
-          expiresAtEpochMs: arm.expiresAtEpochMs,
-        },
-      );
+      rawResult = await platform.readResult(runId, resultTimeoutMs);
     } catch (error) {
       if (error instanceof Bg3TestProtocolError) {
         shouldArchive = true;
@@ -330,34 +413,9 @@ export async function runBg3Test(
       }
       throw error;
     }
-
-    if (result.status === "passed") {
-      const assertionIds = new Set(
-        result.assertions.map((assertion) => assertion.id),
-      );
-      const missingAssertionIds = scenario.requiredAssertionIds.filter(
-        (assertionId) => !assertionIds.has(assertionId),
-      );
-      if (missingAssertionIds.length > 0) {
-        shouldArchive = true;
-        platform.writeOutput(
-          `ERROR invalid-result: Passing result is missing required assertions: ${missingAssertionIds.join(", ")}`,
-        );
-        return 1;
-      }
-    }
-
-    for (const assertion of result.assertions) {
-      platform.writeOutput(
-        `${assertion.passed ? "PASS" : "FAIL"} ${assertion.id}: ${assertion.message}${assertionDetails(assertion)}`,
-      );
-    }
-    if (result.error !== undefined) {
-      platform.writeOutput(`ERROR ${result.error.code}: ${result.error.message}`);
-    }
-    platform.writeOutput(
-      `TIME ${scenario.id}: ${result.durationMs ?? result.completedAtEpochMs - result.startedAtEpochMs} ms`,
-    );
+    const result = reportBg3Result(platform, scenario, rawResult, arm);
+    shouldArchive = true;
+    if (result === undefined) return 1;
     if (
       scenario.launch.kind === "character-creation" &&
       scenario.savePolicy === "create-test-fixture" &&
@@ -376,7 +434,6 @@ export async function runBg3Test(
     platform.writeOutput(
       `${result.status === "passed" ? "PASS" : "FAIL"} ${scenario.id}`,
     );
-    shouldArchive = true;
     return result.status === "passed" ? 0 : 1;
   };
 

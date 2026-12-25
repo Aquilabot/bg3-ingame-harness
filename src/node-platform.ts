@@ -20,6 +20,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import {
   Bg3TestInterruptedError,
   Bg3TestTimeoutError,
+  Bg3UnsafeStateError,
   type Bg3TestPlatform,
   type Bg3TestDisplayMode,
   type LaunchedGame,
@@ -41,6 +42,7 @@ import {
   type Bg3TestMode,
   type Bg3SaveIntent,
   type Bg3SaveRequest,
+  validateBg3SessionTarget,
 } from "./protocol.js";
 import {
   isProtectedBg3SaveId,
@@ -52,7 +54,8 @@ import {
   type Bg3TestScenario,
   type Bg3TestScenarioCatalog,
 } from "./scenario-catalog.js";
-import { inspectBg3SaveLoad } from "./network-log.js";
+import { countBg3SaveLoads, inspectBg3SaveLoad, type Bg3SaveLoadCount } from "./network-log.js";
+import { armBg3SessionRunInPlace, waitForBg3SessionReload } from "./session.js";
 import { createBg3BuiltinBridgeManager } from "./builtin-bridge.js";
 import { createBg3ModSettingsManager, type Bg3ModSettingsEntry } from "./mod-settings.js";
 import {
@@ -66,6 +69,7 @@ import { prepareBg3EngineLogArchive, type Bg3EngineLogArchive, type Bg3ModDiagno
 import { waitForBg3ExitAfterLostValidation } from "./process-exit.js";
 import { archiveBg3LaunchEvidence, createBg3LauncherObservation, type Bg3LauncherObservation } from "./launcher-observation.js";
 import { environmentHasAppId, validateBg3ProcessIdentity } from "./process-identity.js";
+import { findBg3LaunchReaper, terminateOwnedBg3CrashReporters } from "./crash-reporter.js";
 export { environmentHasAppId } from "./process-identity.js";
 import { readSteamCloudLogAfter, type SteamCloudLogCursor } from "./steam-cloud-log.js";
 import { createBg3PointerSession } from "./pointer.js";
@@ -111,6 +115,10 @@ interface NetworkLogIdentity {
 
 interface ActiveLaunch {
   processIdentity: LaunchedGame;
+  /** Steam reaper above the owned BG3, read while BG3 was alive. */
+  launchReaper?: LaunchedGame;
+  /** Crash dump observed for this launch, kept across finalization attempts. */
+  crashDump?: string;
   runId: string;
   mode: Bg3TestMode;
   display?: Bg3TestDisplayMode;
@@ -126,6 +134,57 @@ interface ActiveLaunch {
   };
   validatedSave?: SaveFileIdentity;
   windowDiagnostics?: ReturnType<typeof createBg3WindowDiagnostics>;
+  /** The output BG3 was placed on, kept so a session can renew its rule. */
+  displayOutput?: HeadlessOutput;
+}
+
+/**
+ * One BG3 launch that runs several runtime scenarios. The launch run owns all
+ * shared state (lock, bridge, mod settings, Steam Cloud, display rule, engine
+ * logs); later runs own only their arm, channel and command.
+ */
+interface SessionState {
+  sessionId: string;
+  launchRunId: string;
+  /** The latest run whose arm was accepted. */
+  currentRunId: string;
+  position: number;
+  /** True once currentRunId was archived and its channel and arm removed. */
+  released: boolean;
+  fixtureKey: string;
+  saveId: string;
+  expectedLsvSha256: string;
+  runs: Map<string, { position: number; scenarioId: string; previousRunId?: string }>;
+}
+
+const SESSION_RELOAD_ACK_TIMEOUT_MS = 30_000;
+
+function sessionFixtureKey(scenario: Bg3TestScenario): string | undefined {
+  if (scenario.launch.kind !== "runtime") return undefined;
+  const fixture = scenario.launch.fixture;
+  return JSON.stringify([
+    fixture.id,
+    fixture.saveId,
+    fixture.expectedLsvSha256,
+    fixture.requiredMods.ordered.map((mod) => mod.uuid.toLowerCase()),
+    fixture.requiredMods.present.map((mod) => mod.uuid.toLowerCase()).sort(),
+  ]);
+}
+
+async function copyRunChannel(source: string, destination: string): Promise<void> {
+  const sourceMetadata = await stat(source);
+  if (!sourceMetadata.isDirectory()) {
+    throw new Error(`BG3 run channel is not a directory: ${source}`);
+  }
+  // The run directory is already reserved exclusively. Copy its children
+  // without asking cp to replace that existing destination directory.
+  for (const name of await readdir(source)) {
+    await cp(path.join(source, name), path.join(destination, name), {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+    });
+  }
 }
 
 interface PendingLaunch {
@@ -160,7 +219,12 @@ interface PendingRunLockOwner {
   saveSnapshotBeforeLaunch: SaveFileIdentity[];
 }
 
-type RunLockOwner = ArmedRunLockOwner | PendingRunLockOwner;
+/** Written once the BG3 process is discovered. Keeps the pre-launch save snapshot. */
+interface LaunchedRunLockOwner extends Omit<PendingRunLockOwner, "status"> {
+  status: "launched";
+}
+
+type RunLockOwner = ArmedRunLockOwner | PendingRunLockOwner | LaunchedRunLockOwner;
 
 interface HyprlandWindow {
   address: string;
@@ -553,8 +617,10 @@ export interface NodeBg3TestPlatformOptions {
   /** Steam installation root. Defaults to `<userRoot>/.local/share/Steam`. */
   steamRoot?: string;
   /**
-   * 64-bit Steamworks `libsteam_api.so` exporting `SteamAPI_InitFlat`. Defaults to
-   * `BG3_STEAM_API_LIBRARY`, then `<steamRoot>/steamrt64/libsteam_api.so`.
+   * 64-bit Steamworks `libsteam_api.so` exporting `SteamAPI_InitFlat`. The CLI
+   * resolves it from `BG3_STEAM_API_LIBRARY`, then the config's `steamApiLibrary`.
+   * When unset, defaults to `BG3_STEAM_API_LIBRARY`, then
+   * `<steamRoot>/steamrt64/libsteam_api.so`.
    */
   steamApiLibraryPath?: string;
   /** Directory that receives `.cache/` (Steam helper build, run archives). Defaults to the current directory. */
@@ -934,14 +1000,65 @@ export function assertNoBg3SaveChanges(
   before: Bg3SaveIdentitySnapshot,
   after: Bg3SaveIdentitySnapshot,
   phase: string,
+  detail = "",
 ): void {
   const changes = changedBg3SaveIdentities(before, after);
   if (changes.length === 0) return;
   throw new Error(
     `${changes.length} .lsv identities changed ${phase}: ${changes.map(
       ({ kind, id }) => `${kind}:${id}`,
-    ).join(", ")}`,
+    ).join(", ")}${detail}`,
   );
+}
+
+/** Steam's local copy of BG3 Cloud saves, under `<steamRoot>/userdata/<account>/1086940/remote`. */
+export const BG3_STEAM_REMOTE_SAVE_PATH = path.join("1086940", "remote", "_SAVE_Public", "Savegames", "Story");
+
+/**
+ * Read-only: which save directories also exist in Steam's local remote cache
+ * for any account. BG3 re-materialises those from Steam Cloud at launch.
+ */
+export async function findBg3SavesInSteamRemoteCache(
+  steamRoot: string,
+  saveIds: readonly string[],
+): Promise<Set<string>> {
+  const userdata = path.join(steamRoot, "userdata");
+  let accounts: string[];
+  try {
+    accounts = (await readdir(userdata)).filter((entry) => /^[0-9]+$/.test(entry)).sort();
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ENOENT") return new Set();
+    throw error;
+  }
+  const cached = new Set<string>();
+  for (const saveId of saveIds) {
+    if (saveId === "" || saveId === "." || saveId === ".." || saveId.includes("/")) continue;
+    for (const account of accounts) {
+      try {
+        if ((await lstat(path.join(userdata, account, BG3_STEAM_REMOTE_SAVE_PATH, saveId))).isDirectory()) {
+          cached.add(saveId);
+          break;
+        }
+      } catch (error) {
+        if (!isNodeError(error) || !["ENOENT", "ENOTDIR"].includes(error.code ?? "")) throw error;
+      }
+    }
+  }
+  return cached;
+}
+
+/** Explains created-only save changes by whether Steam holds the same save directories. */
+export function describeBg3CreatedSavesInSteamRemoteCache(
+  createdIds: readonly string[],
+  cachedIds: ReadonlySet<string>,
+  remoteCachePath: string,
+): string {
+  const cached = createdIds.filter((id) => cachedIds.has(id));
+  const uncached = createdIds.filter((id) => !cachedIds.has(id));
+  return [
+    cached.length === 0 ? "" : `. Also present in Steam's local remote cache ${remoteCachePath}, so they are Steam Cloud copies BG3 re-materialised at launch: ${cached.join(", ")}`,
+    uncached.length === 0 ? "" : `. Not present in Steam's local remote cache ${remoteCachePath}: ${uncached.join(", ")}`,
+  ].join("");
 }
 
 // Only a new campaign that declared create-test-fixture may produce a save.
@@ -2300,7 +2417,8 @@ export function createNodeBg3TestPlatform(
         "build.sh",
       ),
       // Steam stopped shipping steamrt64/libsteam_api.so in its October 2026
-      // client update; BG3_STEAM_API_LIBRARY points at a Steamworks copy.
+      // client update. BG3_STEAM_API_LIBRARY or the config's steamApiLibrary
+      // points at a Steamworks copy; the legacy path is only a last resort.
       steamApiLibraryPath:
         options.steamApiLibraryPath ||
         process.env.BG3_STEAM_API_LIBRARY ||
@@ -2337,6 +2455,15 @@ export function createNodeBg3TestPlatform(
   const engineLogArchives = new Map<string, Bg3EngineLogArchive>();
   const launcherObservations = new Map<string, Bg3LauncherObservation>();
   const windowDiagnostics = new Map<string, ReturnType<typeof createBg3WindowDiagnostics>>();
+  let session: SessionState | undefined;
+
+  /** The run a launch serves now: its own, or the latest run of its session. */
+  function launchServesRun(launch: ActiveLaunch, runId: string): boolean {
+    const served = session !== undefined && session.launchRunId === launch.runId
+      ? session.currentRunId
+      : launch.runId;
+    return served === runId;
+  }
 
   function throwIfInterrupted(): void {
     if (options.signal?.aborted !== true) return;
@@ -2644,6 +2771,30 @@ export function createNodeBg3TestPlatform(
     );
     await finishSteamCloudSettlement(owner, phase, true);
     return true;
+  }
+
+  async function assertNoSaveChangesNotingSteamRemoteCache(
+    before: Bg3SaveIdentitySnapshot,
+    after: Bg3SaveIdentitySnapshot,
+    phase: string,
+  ): Promise<void> {
+    const changes = changedBg3SaveIdentities(before, after);
+    if (changes.length === 0) return;
+    let detail = "";
+    if (changes.every(({ kind }) => kind === "created")) {
+      const createdIds = [...new Set(changes.map(({ id }) => id))];
+      const remoteCachePath = path.join(steamRoot, "userdata", "<account>", BG3_STEAM_REMOTE_SAVE_PATH);
+      try {
+        detail = describeBg3CreatedSavesInSteamRemoteCache(
+          createdIds,
+          await findBg3SavesInSteamRemoteCache(steamRoot, createdIds),
+          remoteCachePath,
+        );
+      } catch {
+        detail = `. Steam's local remote cache ${remoteCachePath} could not be read`;
+      }
+    }
+    assertNoBg3SaveChanges(before, after, phase, detail);
   }
 
   async function auditUnchangedSavesAfterCloud(
@@ -3238,6 +3389,24 @@ export function createNodeBg3TestPlatform(
         `BG3 run ${launch.runId} failed save checks and process termination`,
       );
     }
+    // Script Extender's CrashReporter outlives a crashed BG3 inside the same
+    // Steam reaper and holds the AppID session open. Close only one that
+    // descends from this launch's reaper, and only after a detected crash.
+    await record(async () => {
+      if (launch.crashDump === undefined) {
+        const crashDump = await engineLogArchives.get(launch.runId)?.crashObserved();
+        if (crashDump !== undefined) launch.crashDump = crashDump;
+      }
+      if (launch.crashDump === undefined || launch.launchReaper === undefined) return;
+      const closed = await terminateOwnedBg3CrashReporters({
+        reaper: launch.launchReaper,
+        game: processIdentity,
+        waitUntil,
+      });
+      if (closed.length > 0) {
+        console.log(`Closed CrashReporter PID ${closed.join(", ")} left by the BG3 crash in ${launch.crashDump}`);
+      }
+    });
 
     if (launch.mode === "runtime") {
       const unchanged = await record(async () => {
@@ -3372,8 +3541,10 @@ export function createNodeBg3TestPlatform(
       Math.max(0, pending.quarantineUntilEpochMs - Date.now()),
     );
     if (processIdentity !== undefined) {
+      const launchReaper = await findBg3LaunchReaper(processIdentity).catch(() => undefined);
       activeLaunch = {
         processIdentity,
+        ...(launchReaper === undefined ? {} : { launchReaper }),
         runId: pending.runId,
         mode: pending.mode,
         networkLogsBeforeLaunch: pending.networkLogsBeforeLaunch,
@@ -3494,7 +3665,7 @@ export function createNodeBg3TestPlatform(
       typeof owner.quarantineUntilEpochMs !== "number" ||
       !Number.isSafeInteger(owner.quarantineUntilEpochMs) ||
       owner.quarantineUntilEpochMs < 0 ||
-      (owner.status !== "armed" && owner.status !== "pending-steam")
+      (owner.status !== "armed" && owner.status !== "pending-steam" && owner.status !== "launched")
     ) {
       throw new Error("BG3 run lock owner is invalid");
     }
@@ -3554,11 +3725,11 @@ export function createNodeBg3TestPlatform(
       }
       seenPaths.add(identity.lsvPath);
     }
-    return owner as unknown as PendingRunLockOwner;
+    return owner as unknown as PendingRunLockOwner | LaunchedRunLockOwner;
   }
 
   function snapshotFromLockOwner(
-    owner: PendingRunLockOwner,
+    owner: PendingRunLockOwner | LaunchedRunLockOwner,
   ): Bg3SaveIdentitySnapshot {
     return new Map(
       owner.saveSnapshotBeforeLaunch.map((identity) => [
@@ -3579,6 +3750,20 @@ export function createNodeBg3TestPlatform(
 
   async function writeRunLockOwner(owner: RunLockOwner): Promise<void> {
     await writeJsonAtomically(path.join(lockRoot, "owner.json"), owner);
+  }
+
+  async function markRunLockLaunched(runId: string): Promise<void> {
+    const owner = await readRunLockOwner();
+    if (
+      owner.runId !== runId ||
+      owner.pid !== process.pid ||
+      owner.ownerStartTimeTicks !== lockOwnerStartTimeTicks ||
+      owner.status === "armed"
+    ) {
+      throw new Error(`BG3 run lock does not hold the pending launch of ${runId}`);
+    }
+    if (owner.status === "launched") return;
+    await writeRunLockOwner({ ...owner, status: "launched" });
   }
 
   async function clearLegacyRecoveryClaim(): Promise<void> {
@@ -3757,14 +3942,17 @@ export function createNodeBg3TestPlatform(
         `Refusing to recover expired BG3 run ${owner.runId} while BG3 PID ${gameProcesses.map(({ pid }) => pid).join(", ")} is alive`,
       );
     }
-    const recoverySaveSnapshot = owner.status === "pending-steam"
-      ? snapshotFromLockOwner(owner)
-      : await snapshotBg3SaveIdentities(saveRoot);
-    if (owner.status === "pending-steam") {
-      assertNoBg3SaveChanges(
+    // Launched and pending owners compare against the pre-launch snapshot.
+    const recoverySaveSnapshot = owner.status === "armed"
+      ? await snapshotBg3SaveIdentities(saveRoot)
+      : snapshotFromLockOwner(owner);
+    if (owner.status !== "armed") {
+      await assertNoSaveChangesNotingSteamRemoteCache(
         recoverySaveSnapshot,
         await snapshotBg3SaveIdentities(saveRoot),
-        "during expired pending Steam launch",
+        owner.status === "launched"
+          ? "during expired launched BG3 run"
+          : "during expired pending Steam launch",
       );
     }
     const processesBeforeRestore = await listGameProcesses();
@@ -3817,11 +4005,17 @@ export function createNodeBg3TestPlatform(
     await rm(runRoot(owner.runId), { recursive: true, force: true });
   }
 
-  async function acquireRunLock(arm: Bg3TestArm): Promise<void> {
+  /** Returns the run ID of an expired lock owner it recovered, if any. */
+  async function acquireRunLock(claim: {
+    runId: string;
+    createdAt: string;
+    quarantineUntilEpochMs: number;
+  }): Promise<string | undefined> {
     await mkdir(harnessRoot, { recursive: true });
-    await withRunLockGuard(lockGuardPath, async () => {
+    return withRunLockGuard(lockGuardPath, async () => {
       let createdLock = false;
       let recoveredLock = false;
+      let recoveredRunId: string | undefined;
       try {
         await mkdir(lockRoot);
         createdLock = true;
@@ -3835,6 +4029,7 @@ export function createNodeBg3TestPlatform(
           const owner = await readRunLockOwner();
           await recoverExpiredRunLock(owner);
           recoveredLock = true;
+          recoveredRunId = owner.runId;
         }
       }
 
@@ -3858,14 +4053,12 @@ export function createNodeBg3TestPlatform(
       try {
         await writeRunLockOwner({
           schemaVersion: 2,
-          runId: arm.runId,
+          runId: claim.runId,
           pid: process.pid,
           ownerStartTimeTicks: runnerStartTimeTicks,
-          createdAt: arm.createdAt,
+          createdAt: claim.createdAt,
           status: "armed",
-          quarantineUntilEpochMs: bg3HeadlessQuarantineUntilEpochMs(
-            arm.expiresAtEpochMs,
-          ),
+          quarantineUntilEpochMs: claim.quarantineUntilEpochMs,
         });
       } catch (error) {
         lockOwnerStartTimeTicks = undefined;
@@ -3874,7 +4067,160 @@ export function createNodeBg3TestPlatform(
         }
         throw error;
       }
+      return recoveredRunId;
     });
+  }
+
+  /** Restores shared state an earlier run left behind. Requires the run lock. */
+  async function recoverOrphanedSharedState(runId: string): Promise<void> {
+    const existingGames = await listGameProcesses();
+    if (existingGames.length > 0) {
+      throw new Error(
+        `Refusing to recover the BG3 builtin bridge while BG3 PID ${existingGames.map(({ pid }) => pid).join(", ")} is alive`,
+      );
+    }
+    await builtinBridge.recover();
+    assertNoBg3ProcessCandidates(
+      await listGameProcesses(),
+      "orphaned mod settings recovery",
+    );
+    await modSettings.recover();
+    assertNoBg3ProcessCandidates(
+      await listGameProcesses(),
+      "orphaned Steam Cloud recovery",
+    );
+    if (
+      (await loadSteamCloudSettlement()) !== undefined ||
+      await steamCloud.hasPendingTransaction()
+    ) {
+      const recoverySaveSnapshot =
+        await snapshotBg3SaveIdentities(saveRoot);
+      await recoverSteamCloud(
+        runId,
+        "orphaned Steam Cloud recovery",
+        recoverySaveSnapshot,
+      );
+    }
+    assertNoBg3ProcessCandidates(
+      await listGameProcesses(),
+      "orphaned recovery completion",
+    );
+    await clearBg3ModCrashSanityCheck(modCrashSanityCheckPath);
+  }
+
+  /** Lets a live session keep its lock past the first arm's deadline. Same owner, same snapshot. */
+  async function extendRunLockQuarantine(
+    runId: string,
+    untilEpochMs: number,
+  ): Promise<void> {
+    await withRunLockGuard(lockGuardPath, async () => {
+      const owner = await readRunLockOwner();
+      if (
+        owner.runId !== runId ||
+        owner.pid !== process.pid ||
+        owner.ownerStartTimeTicks !== lockOwnerStartTimeTicks ||
+        owner.status !== "launched"
+      ) {
+        throw new Error(`BG3 run lock does not hold the launched session of ${runId}`);
+      }
+      if (owner.quarantineUntilEpochMs >= untilEpochMs) return;
+      await writeRunLockOwner({ ...owner, quarantineUntilEpochMs: untilEpochMs });
+    });
+  }
+
+  async function renewSessionDisplayRule(
+    launch: ActiveLaunch,
+    arm: Bg3TestArm,
+  ): Promise<void> {
+    const output = launch.displayOutput;
+    if (
+      output === undefined ||
+      output.runId !== launch.runId ||
+      headlessRuleRunId !== launch.runId
+    ) {
+      throw new Error("The BG3 display rule is not owned by the session launch run");
+    }
+    const remainingMs = Math.max(
+      1,
+      bg3HeadlessQuarantineUntilEpochMs(arm.expiresAtEpochMs) - Date.now(),
+    );
+    await runHyprctl([
+      "eval",
+      bg3HeadlessWindowRuleInstallExpression(
+        launch.runId, remainingMs, output.kind === "visible" ? output.name : undefined,
+      ),
+    ]);
+  }
+
+  /** Save loads recorded by the network logs this launch created, oldest log first. */
+  async function countLaunchSaveLoads(
+    launch: ActiveLaunch,
+    saveId: string,
+  ): Promise<Bg3SaveLoadCount> {
+    const logs = (await listNetworkLogs(gameRoot))
+      .filter((log) => !launch.networkLogsBeforeLaunch.has(log.key))
+      .sort((left, right) => left.modifiedAtMs - right.modifiedAtMs);
+    let requests = 0;
+    let completed = 0;
+    let lastCompleted = false;
+    let unexpectedSaveId: string | undefined;
+    for (const log of logs) {
+      const count = countBg3SaveLoads(await readFile(log.path, "utf8"), saveId);
+      requests += count.requests;
+      completed += count.completed;
+      if (count.requests > 0) lastCompleted = count.lastCompleted;
+      unexpectedSaveId ??= count.unexpectedSaveId;
+    }
+    return {
+      requests,
+      completed,
+      lastCompleted,
+      ...(unexpectedSaveId === undefined ? {} : { unexpectedSaveId }),
+    };
+  }
+
+  /** Removes arm.json when it names runId; refuses an arm that belongs to another run. */
+  async function removeArmOf(runIds: ReadonlySet<string>): Promise<void> {
+    try {
+      const raw = await readFile(armPath, "utf8");
+      const arm = JSON.parse(raw) as { runId?: unknown };
+      if (typeof arm.runId !== "string" || !runIds.has(arm.runId)) {
+        throw new Error(
+          `BG3 arm belongs to ${String(arm.runId)}, not ${[...runIds].join(", ")}`,
+        );
+      }
+      await rm(armPath, { force: true });
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return;
+      throw error;
+    }
+    if (await pathExists(armPath)) {
+      throw new Error(`BG3 arm still exists after cleanup: ${[...runIds].join(", ")}`);
+    }
+  }
+
+  async function writeSessionEvidence(
+    destination: string,
+    runId: string,
+  ): Promise<void> {
+    const current = session;
+    const run = current?.runs.get(runId);
+    if (current === undefined || run === undefined) return;
+    await writeFile(
+      path.join(destination, "session.json"),
+      `${JSON.stringify({
+        schemaVersion: 1,
+        sessionId: current.sessionId,
+        launchRunId: current.launchRunId,
+        runId,
+        scenarioId: run.scenarioId,
+        position: run.position,
+        ...(run.previousRunId === undefined ? {} : { previousRunId: run.previousRunId }),
+        saveId: current.saveId,
+        expectedLsvSha256: current.expectedLsvSha256,
+      }, null, 2)}\n`,
+      { encoding: "utf8", flag: "wx", mode: 0o600 },
+    );
   }
 
   async function releaseRunLock(runId: string): Promise<void> {
@@ -3908,41 +4254,22 @@ export function createNodeBg3TestPlatform(
           `Refusing to arm disallowed ${arm.mode} save: ${arm.saveId}`,
         );
       }
-      await acquireRunLock(arm);
+      const fixtureKey = sessionFixtureKey(scenario);
+      if (arm.session !== undefined) {
+        validateBg3SessionTarget(arm);
+        if (arm.session.position !== 1 || session !== undefined || fixtureKey === undefined) {
+          throw new Error("A BG3 session starts with exactly one launch run");
+        }
+      }
+      await acquireRunLock({
+        runId: arm.runId,
+        createdAt: arm.createdAt,
+        quarantineUntilEpochMs: bg3HeadlessQuarantineUntilEpochMs(
+          arm.expiresAtEpochMs,
+        ),
+      });
       try {
-        const existingGames = await listGameProcesses();
-        if (existingGames.length > 0) {
-          throw new Error(
-            `Refusing to recover the BG3 builtin bridge while BG3 PID ${existingGames.map(({ pid }) => pid).join(", ")} is alive`,
-          );
-        }
-        await builtinBridge.recover();
-        assertNoBg3ProcessCandidates(
-          await listGameProcesses(),
-          "orphaned mod settings recovery",
-        );
-        await modSettings.recover();
-        assertNoBg3ProcessCandidates(
-          await listGameProcesses(),
-          "orphaned Steam Cloud recovery",
-        );
-        if (
-          (await loadSteamCloudSettlement()) !== undefined ||
-          await steamCloud.hasPendingTransaction()
-        ) {
-          const recoverySaveSnapshot =
-            await snapshotBg3SaveIdentities(saveRoot);
-          await recoverSteamCloud(
-            arm.runId,
-            "orphaned Steam Cloud recovery",
-            recoverySaveSnapshot,
-          );
-        }
-        assertNoBg3ProcessCandidates(
-          await listGameProcesses(),
-          "orphaned recovery completion",
-        );
-        await clearBg3ModCrashSanityCheck(modCrashSanityCheckPath);
+        await recoverOrphanedSharedState(arm.runId);
         assertNoBg3ProcessCandidates(
           await listGameProcesses(),
           "run arming after mod crash marker removal",
@@ -3951,6 +4278,19 @@ export function createNodeBg3TestPlatform(
         await writeJsonAtomically(armPath, arm);
         armedRun = arm;
         issuedCommand = undefined;
+        if (arm.session !== undefined && fixtureKey !== undefined && scenario.launch.kind === "runtime") {
+          session = {
+            sessionId: arm.session.sessionId,
+            launchRunId: arm.runId,
+            currentRunId: arm.runId,
+            position: 1,
+            released: false,
+            fixtureKey,
+            saveId: scenario.launch.fixture.saveId,
+            expectedLsvSha256: scenario.launch.fixture.expectedLsvSha256,
+            runs: new Map([[arm.runId, { position: 1, scenarioId: arm.scenarioId }]]),
+          };
+        }
       } catch (error) {
         await rm(runRoot(arm.runId), { recursive: true, force: true });
         await releaseRunLock(arm.runId);
@@ -3958,11 +4298,37 @@ export function createNodeBg3TestPlatform(
       }
     },
 
+    async recoverSharedState(): Promise<string> {
+      if (armedRun !== undefined || session !== undefined) {
+        throw new Error(`Refusing to recover while this runner holds BG3 run ${armedRun?.runId ?? session?.currentRunId ?? ""}`);
+      }
+      // Holds the run lock like an armed run so nothing launches meanwhile,
+      // but never arms, writes a command or starts Steam.
+      const runId = `recover-${randomUUID()}`;
+      const recoveredRunId = await acquireRunLock({
+        runId,
+        createdAt: new Date().toISOString(),
+        quarantineUntilEpochMs: Date.now(),
+      });
+      try {
+        await recoverOrphanedSharedState(runId);
+      } finally {
+        await releaseRunLock(runId);
+      }
+      return recoveredRunId === undefined
+        ? "No expired BG3 run lock was held; shared state is restored"
+        : `Recovered expired BG3 run ${recoveredRunId}; shared state is restored`;
+    },
+
     async cleanupRun(runId): Promise<void> {
       validateRunId(runId);
       // Orphan recovery belongs to armRun after it acquires the run lock.
       // Pre-arm cleanup and cleanup after rejected arming own no shared state.
-      if (armedRun?.runId !== runId) return;
+      // A session's latest run, released or not, stands for the whole launch.
+      const owningSession = session?.currentRunId === runId ? session : undefined;
+      if (armedRun?.runId !== runId && owningSession === undefined) return;
+      const ownerRunId = owningSession?.launchRunId ?? runId;
+      const ownedRunIds = new Set(owningSession === undefined ? [runId] : owningSession.runs.keys());
       const cleanupErrors: unknown[] = [];
       const attempt = async (operation: () => Promise<void>): Promise<void> => {
         try {
@@ -3971,11 +4337,11 @@ export function createNodeBg3TestPlatform(
           cleanupErrors.push(error);
         }
       };
-      if (activeLaunch?.runId === runId) {
+      if (activeLaunch?.runId === ownerRunId) {
         await finalizeActiveGame(activeLaunch.processIdentity);
       }
-      if (pendingLaunch?.runId === runId) {
-        await finalizePendingLaunch(runId);
+      if (pendingLaunch?.runId === ownerRunId) {
+        await finalizePendingLaunch(ownerRunId);
       }
       await attempt(async () => {
         assertNoBg3ProcessCandidates(
@@ -3992,52 +4358,38 @@ export function createNodeBg3TestPlatform(
           await listGameProcesses(),
           "run cleanup shared-state recovery",
         );
-        await builtinBridge.restore(runId);
+        await builtinBridge.restore(ownerRunId);
         assertNoBg3ProcessCandidates(
           await listGameProcesses(),
           "run cleanup mod settings recovery",
         );
-        await modSettings.restore(runId);
+        await modSettings.restore(ownerRunId);
         const recoverySaveSnapshot =
           await snapshotBg3SaveIdentities(saveRoot);
         await recoverSteamCloud(
-          runId,
+          ownerRunId,
           "run cleanup Steam Cloud recovery",
           recoverySaveSnapshot,
         );
       }
 
-      await attempt(async () => cleanupHeadlessIsolation(runId));
-      await attempt(async () => {
-        await rm(runRoot(runId), { recursive: true, force: true });
-        if (await pathExists(runRoot(runId))) {
-          throw new Error(`BG3 run channel still exists after cleanup: ${runId}`);
-        }
-      });
-      await attempt(async () => {
-        try {
-          const raw = await readFile(armPath, "utf8");
-          const arm = JSON.parse(raw) as { runId?: unknown };
-          if (arm.runId !== runId) {
-            throw new Error(
-              `BG3 arm belongs to ${String(arm.runId)}, not ${runId}`,
-            );
+      await attempt(async () => cleanupHeadlessIsolation(ownerRunId));
+      for (const ownedRunId of ownedRunIds) {
+        await attempt(async () => {
+          await rm(runRoot(ownedRunId), { recursive: true, force: true });
+          if (await pathExists(runRoot(ownedRunId))) {
+            throw new Error(`BG3 run channel still exists after cleanup: ${ownedRunId}`);
           }
-          await rm(armPath, { force: true });
-        } catch (error) {
-          if (isNodeError(error) && error.code === "ENOENT") return;
-          throw error;
-        }
-        if (await pathExists(armPath)) {
-          throw new Error(`BG3 arm still exists after cleanup: ${runId}`);
-        }
-      });
+        });
+      }
+      await attempt(async () => removeArmOf(ownedRunIds));
 
       if (cleanupErrors.length === 0) {
-        await attempt(async () => releaseRunLock(runId));
-        if (cleanupErrors.length === 0 && armedRun?.runId === runId) {
+        await attempt(async () => releaseRunLock(ownerRunId));
+        if (cleanupErrors.length === 0) {
           armedRun = undefined;
           issuedCommand = undefined;
+          session = undefined;
         }
       }
 
@@ -4051,54 +4403,234 @@ export function createNodeBg3TestPlatform(
 
     async archiveRunArtifacts(runId): Promise<void> {
       validateRunId(runId);
+      const owningSession = session?.runs.has(runId) === true ? session : undefined;
+      if (owningSession !== undefined && owningSession.currentRunId !== runId) {
+        throw new Error(`Only the last run of BG3 session ${owningSession.sessionId} archives its launch evidence`);
+      }
+      // Launch evidence belongs to the launch run; a session files it with its
+      // last run. A released last run already has its own archive.
+      const evidenceRunId = owningSession?.launchRunId ?? runId;
+      const released = owningSession?.released === true;
       const source = runRoot(runId);
-      const destination = path.join(
+      const runArchive = path.join(
         workRoot,
         ".cache",
         "bg3-test-runs",
         runId,
       );
+      const destination = released ? path.join(runArchive, "session-end") : runArchive;
       await archiveBg3LaunchEvidence(destination, [
         async () => {
-          const sourceMetadata = await stat(source);
-          if (!sourceMetadata.isDirectory()) {
-            throw new Error(`BG3 run channel is not a directory: ${source}`);
-          }
-          // The run directory is already reserved exclusively. Copy its children
-          // without asking cp to replace that existing destination directory.
-          for (const name of await readdir(source)) {
-            await cp(path.join(source, name), path.join(destination, name), {
-              recursive: true,
-              force: false,
-              errorOnExist: true,
-            });
-          }
+          if (released) return;
+          await copyRunChannel(source, destination);
         },
         async () => {
-          const archiveLogs = engineLogArchives.get(runId);
+          if (owningSession === undefined || released) return;
+          await writeSessionEvidence(destination, runId);
+        },
+        async () => {
+          const archiveLogs = engineLogArchives.get(evidenceRunId);
           if (archiveLogs !== undefined) {
             await archiveLogs.archive(destination);
-            engineLogArchives.delete(runId);
+            engineLogArchives.delete(evidenceRunId);
           }
         },
         async () => {
-          const launcher = launcherObservations.get(runId);
+          const launcher = launcherObservations.get(evidenceRunId);
           if (launcher !== undefined) {
             await launcher.archive(destination);
-            launcherObservations.delete(runId);
+            launcherObservations.delete(evidenceRunId);
           }
         },
         async () => {
-          const diagnostic = windowDiagnostics.get(runId);
+          const diagnostic = windowDiagnostics.get(evidenceRunId);
           if (diagnostic === undefined) return;
           try {
             await diagnostic.archive(async (phase, contents) => writeFile(
               path.join(destination, `window-diagnostic-${phase}.json`), contents,
               { encoding: "utf8", flag: "wx", mode: 0o600 },
             ));
-          } finally { windowDiagnostics.delete(runId); }
+          } finally { windowDiagnostics.delete(evidenceRunId); }
         },
       ]);
+    },
+
+    async releaseSessionRun(runId): Promise<void> {
+      validateRunId(runId);
+      const current = session;
+      const launch = activeLaunch;
+      if (
+        current === undefined ||
+        current.currentRunId !== runId ||
+        current.released ||
+        launch === undefined ||
+        launch.runId !== current.launchRunId ||
+        armedRun?.runId !== runId ||
+        issuedCommand?.runId !== runId
+      ) {
+        throw new Error(`Refusing to release ${runId}: it is not the finished run of the live BG3 session`);
+      }
+      if (!(await pathExists(path.join(runRoot(runId), "result.json")))) {
+        throw new Error(`Refusing to release BG3 session run ${runId} before its result exists`);
+      }
+      const destination = path.join(workRoot, ".cache", "bg3-test-runs", runId);
+      await archiveBg3LaunchEvidence(destination, [
+        async () => copyRunChannel(runRoot(runId), destination),
+        async () => writeSessionEvidence(destination, runId),
+      ]);
+      await rm(runRoot(runId), { recursive: true, force: true });
+      if (await pathExists(runRoot(runId))) {
+        throw new Error(`BG3 run channel still exists after release: ${runId}`);
+      }
+      await removeArmOf(new Set([runId]));
+      current.released = true;
+      armedRun = undefined;
+      issuedCommand = undefined;
+    },
+
+    async armSessionRun(arm): Promise<void> {
+      validateRunId(arm.runId);
+      const current = session;
+      const launch = activeLaunch;
+      const scenario = catalog.get(arm.scenarioId);
+      if (
+        current === undefined ||
+        !current.released ||
+        launch === undefined ||
+        launch.runId !== current.launchRunId ||
+        launch.mode !== "runtime" ||
+        armedRun !== undefined ||
+        scenario === undefined ||
+        !wireTargetMatchesScenario(arm, scenario) ||
+        arm.timeoutMs !== scenario.timeoutMs ||
+        scenario.pointer !== undefined ||
+        sessionFixtureKey(scenario) !== current.fixtureKey ||
+        current.runs.has(arm.runId)
+      ) {
+        throw new Error(`Refusing to arm ${arm.runId} into the live BG3 session`);
+      }
+      throwIfInterrupted();
+      const previousRunId = current.currentRunId;
+      // Registered first so final cleanup also removes a channel or arm that a
+      // failed rollback left behind. currentRunId moves only on success.
+      current.runs.set(arm.runId, {
+        position: current.position + 1,
+        scenarioId: arm.scenarioId,
+        previousRunId,
+      });
+      await armBg3SessionRunInPlace(
+        arm,
+        {
+          sessionId: current.sessionId,
+          launchRunId: current.launchRunId,
+          runId: current.currentRunId,
+          position: current.position,
+          saveId: current.saveId,
+        },
+        bg3HeadlessQuarantineUntilEpochMs(arm.expiresAtEpochMs),
+        Date.now(),
+        {
+          assertGameAlive: async () => assertLaunchRunning(
+            launch,
+            "BG3 exited before the next session run could be armed",
+          ),
+          assertOnlyOwnedGame: async () => assertOnlyActiveGameProcess(
+            launch,
+            "arming the next session run",
+          ),
+          assertSavesUnchanged: async () => {
+            try {
+              assertNoBg3SaveChanges(
+                launch.saveSnapshotBeforeLaunch,
+                await snapshotBg3SaveIdentities(saveRoot),
+                "between session runs",
+              );
+            } catch (error) {
+              throw new Bg3UnsafeStateError(
+                error instanceof Error ? error.message : String(error),
+                { cause: error },
+              );
+            }
+          },
+          assertFixtureHash: async () => assertRuntimeFixtureLsvHash(
+            saveRoot,
+            current.saveId,
+            current.expectedLsvSha256,
+          ),
+          countLoads: async () => countLaunchSaveLoads(launch, current.saveId),
+          extendLock: async (untilEpochMs) => extendRunLockQuarantine(
+            current.launchRunId,
+            untilEpochMs,
+          ),
+          renewDisplay: async (nextArm) => renewSessionDisplayRule(launch, nextArm),
+          createChannel: async (nextRunId) => {
+            await mkdir(path.join(harnessRoot, "runs"), { recursive: true });
+            await mkdir(runRoot(nextRunId));
+          },
+          writeArm: async (nextArm) => writeJsonAtomically(armPath, nextArm),
+          writeReloadRequest: async (request) => writeJsonAtomically(
+            path.join(runRoot(request.runId), "reload-request.json"),
+            request,
+          ),
+          removeArm: async (nextRunId) => removeArmOf(new Set([nextRunId])),
+          removeChannel: async (nextRunId) => {
+            await rm(runRoot(nextRunId), { recursive: true, force: true });
+          },
+        },
+      );
+      current.position += 1;
+      current.currentRunId = arm.runId;
+      current.released = false;
+      armedRun = arm;
+      issuedCommand = undefined;
+    },
+
+    async waitForSessionReload(runId, timeoutMs): Promise<void> {
+      validateRunId(runId);
+      const current = session;
+      const launch = activeLaunch;
+      const arm = armedRun;
+      if (
+        current === undefined ||
+        current.currentRunId !== runId ||
+        current.released ||
+        launch === undefined ||
+        launch.runId !== current.launchRunId ||
+        arm?.runId !== runId
+      ) {
+        throw new Error(`Cannot wait for the reload of ${runId} outside the live BG3 session`);
+      }
+      await waitForBg3SessionReload({
+        arm,
+        timeoutMs,
+        acknowledgementTimeoutMs: SESSION_RELOAD_ACK_TIMEOUT_MS,
+        pollMs: FILE_POLL_MS,
+        now: Date.now,
+        sleep: async (durationMs) => wait(durationMs),
+        assertGameAlive: async () => assertLaunchRunning(
+          launch,
+          "BG3 exited during the in-game fixture reload",
+        ),
+        // The game writes these files in place; a partial write reads as absent.
+        readArtifact: async (name) => {
+          const artifact = await readRunArtifact(runId, name);
+          return artifact === undefined || !containsValidJson(artifact.contents)
+            ? undefined
+            : artifact.contents;
+        },
+        countLoads: async () => countLaunchSaveLoads(launch, current.saveId),
+      });
+    },
+
+    async recordSession(sessionId, record): Promise<void> {
+      validateRunId(sessionId);
+      const directory = path.join(workRoot, ".cache", "bg3-test-sessions");
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        path.join(directory, `${sessionId}.json`),
+        `${JSON.stringify(record, null, 2)}\n`,
+        { encoding: "utf8", flag: "wx", mode: 0o600 },
+      );
     },
 
     async writeCommand(command): Promise<void> {
@@ -4122,7 +4654,7 @@ export function createNodeBg3TestPlatform(
       ) {
         throw new Error("Refusing to write a command that does not match the armed run");
       }
-      if (activeLaunch?.runId === command.runId) {
+      if (activeLaunch !== undefined && launchServesRun(activeLaunch, command.runId)) {
         await activeLaunch.windowDiagnostics?.capture("before-command", "command-write");
         throwIfInterrupted();
       }
@@ -4311,9 +4843,12 @@ export function createNodeBg3TestPlatform(
             `Timed out after ${PROCESS_DISCOVERY_TIMEOUT_MS} ms waiting for the BG3 process`,
           );
         }
+        const launchReaper = await findBg3LaunchReaper(launchedProcess);
 
         activeLaunch = {
           processIdentity: launchedProcess,
+          ...(launchReaper === undefined ? {} : { launchReaper }),
+          displayOutput: output,
           runId,
           mode,
           display,
@@ -4324,6 +4859,7 @@ export function createNodeBg3TestPlatform(
           saveSnapshotBeforeLaunch,
         };
         pendingLaunch = undefined;
+        await markRunLockLaunched(runId);
         const placedWindow = output.kind === "headless"
           ? await moveGameToHeadless(launchedProcess, output)
           : await verifyVisibleGameWindow(launchedProcess, output);
@@ -4366,8 +4902,12 @@ export function createNodeBg3TestPlatform(
 
         if (launchedProcess !== undefined) {
           const recoveredProcess = launchedProcess;
+          const launchReaper = activeLaunch === undefined
+            ? await findBg3LaunchReaper(recoveredProcess).catch(() => undefined)
+            : undefined;
           activeLaunch ??= {
             processIdentity: recoveredProcess,
+            ...(launchReaper === undefined ? {} : { launchReaper }),
             runId,
             mode,
             networkLogsBeforeLaunch,
@@ -4377,6 +4917,7 @@ export function createNodeBg3TestPlatform(
             saveSnapshotBeforeLaunch,
           };
           pendingLaunch = undefined;
+          await recordCleanup(async () => markRunLockLaunched(runId));
           await recordCleanup(async () => finalizeActiveGame(recoveredProcess));
         } else if (!steamSpawned) {
           if (builtinBridgePrepared) {
@@ -4460,7 +5001,7 @@ export function createNodeBg3TestPlatform(
           const contents = await readFile(log.path, "utf8");
           const inspection = inspectBg3SaveLoad(contents, saveId);
           if (inspection.unexpectedSaveId !== undefined) {
-            throw new Error(
+            throw new Bg3UnsafeStateError(
               `BG3 requested unexpected save ${inspection.unexpectedSaveId} in ${log.path}`,
             );
           }
@@ -4544,7 +5085,7 @@ export function createNodeBg3TestPlatform(
         scenario === undefined ||
         scenarioMode(scenario) !== mode ||
         launch === undefined ||
-        launch.runId !== runId ||
+        !launchServesRun(launch, runId) ||
         launch.mode !== mode ||
         launch.builtinBridgePrepared !== true ||
         arm === undefined ||
@@ -4728,24 +5269,24 @@ export function createNodeBg3TestPlatform(
         maxBytes: MAX_RESULT_BYTES,
         startupGraceMs: SERVER_RESULT_GRACE_MS,
         finalizingDiscoveryGraceMs:
-          launch?.runId === runId
+          launch !== undefined && launchServesRun(launch, runId)
             ? BG3_SERVER_FINALIZING_DISCOVERY_GRACE_MS
             : 1_000,
-        resultDrainMs: launch?.runId === runId
+        resultDrainMs: launch !== undefined && launchServesRun(launch, runId)
           ? BG3_SERVER_RESULT_DRAIN_MS
           : 0,
         now: Date.now,
         sleep: async (durationMs) => wait(durationMs),
         assertGameRunning: async () => {
           throwIfInterrupted();
-          if (launch === undefined || launch.runId !== runId) return;
+          if (launch === undefined || !launchServesRun(launch, runId)) return;
           await assertLaunchRunning(
             launch,
             "BG3 exited before the Server result was available",
           );
         },
         onServerFinalizing: async () => {
-          if (launch?.runId === runId) await launch.windowDiagnostics?.capture("terminal-observation", "server-finalizing");
+          if (launch !== undefined && launchServesRun(launch, runId)) await launch.windowDiagnostics?.capture("terminal-observation", "server-finalizing");
         },
         readArtifact: async (name) => readRunArtifact(runId, name),
         onSaveIntent: async (intent) => acknowledgeSaveIntent(intent),

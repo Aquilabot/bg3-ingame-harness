@@ -189,3 +189,27 @@ it("rejects mod diagnostics outside one Script Extender folder", async () => {
       .rejects.toThrow("one folder under Script Extender");
   }
 });
+
+it("reports a non-empty crash dump of this launch without waiting for it to settle", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "bg3-harness-crash-observed-"));
+  try {
+    const bin = path.join(root, "game", "bin");
+    const temp = path.join(root, "Temp");
+    const data = path.join(root, "Larian Studios", "Baldur's Gate 3");
+    await mkdir(bin, { recursive: true });
+    await mkdir(temp);
+    await writeFile(path.join(bin, "CrashDump - previous.dmp"), "old crash");
+    const minidump = path.join(temp, "OsiExtMiniDump.dmp");
+    await writeFile(minidump, "old");
+    await utimes(minidump, 1, 1);
+    const archive = await prepareBg3EngineLogArchive(path.join(root, "game"), data, () => 0);
+    await expect(archive.crashObserved()).resolves.toBeUndefined();
+    await writeFile(path.join(bin, "CrashDump - empty.dmp"), "");
+    await expect(archive.crashObserved()).resolves.toBeUndefined();
+    await writeFile(minidump, "MDMP extender crash");
+    await expect(archive.crashObserved()).resolves.toBe("OsiExtMiniDump.dmp");
+    await expect(archive.assertNoCrash()).resolves.toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

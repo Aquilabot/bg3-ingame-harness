@@ -28,7 +28,9 @@ import {
   auditBg3SavePostconditionForDuration,
   changedBg3SaveIdentities,
   createNodeBg3TestPlatform,
+  describeBg3CreatedSavesInSteamRemoteCache,
   environmentHasAppId,
+  findBg3SavesInSteamRemoteCache,
   focusBg3VisibleWindowOnce,
   identifyCreatedHeadlessOutput,
   identifyReusableHeadlessOutput,
@@ -3659,6 +3661,203 @@ describe("Node BG3 platform", () => {
       });
     } finally {
       await rm(saveRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Node BG3 platform recovery mode", () => {
+  const steamPath = ".local/share/Steam";
+  const localAppData = `${steamPath}/steamapps/compatdata/1086940/pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/Baldur's Gate 3`;
+  const idleSteamCloud: Bg3SteamCloudManager = {
+    hasPendingTransaction: async () => false,
+    pendingOriginalEnabled: async () => undefined,
+    prepare: async () => {
+      throw new Error("unexpected Cloud prepare");
+    },
+    restore: async () => {
+      throw new Error("unexpected Cloud restore");
+    },
+    recover: async () => {
+      throw new Error("unexpected Cloud recover");
+    },
+  };
+
+  async function recoveryFixture(owner: Record<string, unknown>) {
+    const userRoot = await mkdtemp(path.join(os.tmpdir(), "bg3-harness-recover-"));
+    const harnessRoot = path.join(userRoot, localAppData, "Script Extender/BG3InGameHarness/TestHarness");
+    const saveRoot = path.join(userRoot, localAppData, "PlayerProfiles/Public/Savegames/Story");
+    const remoteRoot = path.join(userRoot, steamPath, "userdata/123456/1086940/remote/_SAVE_Public/Savegames/Story");
+    await Promise.all([
+      mkdir(path.join(harnessRoot, "active.lock"), { recursive: true }),
+      mkdir(path.join(harnessRoot, `runs/${String(owner.runId)}`), { recursive: true }),
+      mkdir(saveRoot, { recursive: true }),
+    ]);
+    await Promise.all([
+      writeFile(path.join(harnessRoot, "active.lock/owner.json"), JSON.stringify(owner)),
+      writeFile(path.join(harnessRoot, "arm.json"), JSON.stringify({ runId: owner.runId })),
+    ]);
+    const platform = createNodeBg3TestPlatform({
+      ...testPlatformOptions,
+      userRoot,
+      steamCloudManager: idleSteamCloud,
+      steamCloudSaveAuditMs: 0,
+    });
+    return { userRoot, harnessRoot, saveRoot, remoteRoot, platform };
+  }
+
+  const expiredOwner = (status: string, extra: Record<string, unknown> = {}) => ({
+    schemaVersion: 2,
+    runId: "run-expired-recover",
+    pid: 2_147_483_647,
+    ownerStartTimeTicks: "1",
+    createdAt: "2026-10-24T10:00:00.000Z",
+    status,
+    quarantineUntilEpochMs: Date.now() - 1,
+    ...(status === "armed" ? {} : { saveSnapshotBeforeLaunch: [] }),
+    ...extra,
+  });
+
+  async function withoutHyprland<T>(callback: () => Promise<T>): Promise<T> {
+    const previous = process.env.HYPRLAND_INSTANCE_SIGNATURE;
+    delete process.env.HYPRLAND_INSTANCE_SIGNATURE;
+    try {
+      return await callback();
+    } finally {
+      if (previous !== undefined) process.env.HYPRLAND_INSTANCE_SIGNATURE = previous;
+    }
+  }
+
+  it("recovers an expired pending Steam lock and releases it without arming", async () => {
+    const f = await recoveryFixture(expiredOwner("pending-steam"));
+    try {
+      await withoutHyprland(async () => {
+        await expect(runBg3Test(["--recover"], f.platform, testCatalog)).resolves.toBe(0);
+      });
+      await expect(stat(path.join(f.harnessRoot, "active.lock"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(path.join(f.harnessRoot, "arm.json"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(path.join(f.harnessRoot, "runs/run-expired-recover"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(withoutHyprland(async () => f.platform.recoverSharedState!()))
+        .resolves.toBe("No expired BG3 run lock was held; shared state is restored");
+      await expect(stat(path.join(f.harnessRoot, "active.lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps refusing a quarantined lock and leaves its owner untouched", async () => {
+    const owner = { ...expiredOwner("pending-steam"), quarantineUntilEpochMs: Date.now() + 60_000 };
+    const f = await recoveryFixture(owner);
+    try {
+      const before = await readFile(path.join(f.harnessRoot, "active.lock/owner.json"), "utf8");
+      await expect(withoutHyprland(async () => f.platform.recoverSharedState!()))
+        .rejects.toThrow("run-expired-recover is quarantined until");
+      await expect(readFile(path.join(f.harnessRoot, "active.lock/owner.json"), "utf8")).resolves.toBe(before);
+      await expect(stat(path.join(f.harnessRoot, "arm.json"))).resolves.toBeDefined();
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses created saves and says which are re-materialised Steam Cloud copies", async () => {
+    const f = await recoveryFixture(expiredOwner("pending-steam"));
+    try {
+      for (const id of ["Cloud__AutoSave_0", "Local__AutoSave_0"]) {
+        await mkdir(path.join(f.saveRoot, id));
+        await writeFile(path.join(f.saveRoot, id, `${id}.lsv`), "save");
+      }
+      await mkdir(path.join(f.remoteRoot, "Cloud__AutoSave_0"), { recursive: true });
+      const before = await readFile(path.join(f.harnessRoot, "active.lock/owner.json"), "utf8");
+      const failure = await withoutHyprland(async () => f.platform.recoverSharedState!())
+        .then(() => undefined, (error: unknown) => error as Error);
+      expect(failure?.message).toContain(
+        "2 .lsv identities changed during expired pending Steam launch: created:Cloud__AutoSave_0, created:Local__AutoSave_0",
+      );
+      expect(failure?.message).toContain(
+        "so they are Steam Cloud copies BG3 re-materialised at launch: Cloud__AutoSave_0",
+      );
+      expect(failure?.message).toContain("Not present in Steam's local remote cache");
+      expect(failure?.message).toMatch(/remote cache [^:]*: Local__AutoSave_0$/);
+      await expect(readFile(path.join(f.harnessRoot, "active.lock/owner.json"), "utf8")).resolves.toBe(before);
+      await expect(readFile(path.join(f.saveRoot, "Cloud__AutoSave_0/Cloud__AutoSave_0.lsv"), "utf8")).resolves.toBe("save");
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers an expired launched lock before arming a new run", async () => {
+    const f = await recoveryFixture(expiredOwner("launched"));
+    try {
+      await withoutHyprland(async () => f.platform.armRun({
+        schemaVersion: 2,
+        runId: "run-after-launched",
+        scenarioId: "core.runtime-smoke",
+        ...runtimeWireRequirements,
+        mode: "runtime",
+        saveId: "harness-fixture__AutoSave_0",
+        createdAt: "2026-10-24T12:00:00.000Z",
+        expiresAt: "2026-10-24T12:06:00.000Z",
+        createdAtEpochMs: 1792843200000,
+        expiresAtEpochMs: 1792843560000,
+        timeoutMs: 360_000,
+      }));
+      await expect(readFile(path.join(f.harnessRoot, "active.lock/owner.json"), "utf8"))
+        .resolves.toContain('"runId": "run-after-launched"');
+      await expect(stat(path.join(f.harnessRoot, "runs/run-expired-recover"))).rejects.toMatchObject({ code: "ENOENT" });
+      await f.platform.cleanupRun("run-after-launched");
+      await expect(stat(path.join(f.harnessRoot, "active.lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("compares an expired launched lock against its pre-launch snapshot", async () => {
+    const f = await recoveryFixture(expiredOwner("launched"));
+    try {
+      await mkdir(path.join(f.saveRoot, "Created__AutoSave_0"));
+      await writeFile(path.join(f.saveRoot, "Created__AutoSave_0/Created__AutoSave_0.lsv"), "save");
+      await expect(withoutHyprland(async () => f.platform.recoverSharedState!())).rejects.toThrow(
+        "1 .lsv identities changed during expired launched BG3 run: created:Created__AutoSave_0. Not present in Steam's local remote cache",
+      );
+      await expect(readFile(path.join(f.harnessRoot, "active.lock/owner.json"), "utf8"))
+        .resolves.toContain('"status":"launched"');
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [{ status: "launched", saveSnapshotBeforeLaunch: undefined }, "BG3 pending run lock owner is invalid"],
+    [{ status: "launched", gameProcess: { pid: 1 } }, "BG3 pending run lock owner is invalid"],
+    [{ status: "running" }, "BG3 run lock owner is invalid"],
+  ])("rejects an invalid lock owner %j", async (overrides, message) => {
+    const owner: Record<string, unknown> = { ...expiredOwner("launched"), ...overrides };
+    for (const key of Object.keys(owner)) if (owner[key] === undefined) delete owner[key];
+    const f = await recoveryFixture(owner);
+    try {
+      await expect(withoutHyprland(async () => f.platform.recoverSharedState!())).rejects.toThrow(message);
+      await expect(stat(path.join(f.harnessRoot, "active.lock/owner.json"))).resolves.toBeDefined();
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("looks up save directories in every Steam account's remote cache, read-only", async () => {
+    const steamRoot = await mkdtemp(path.join(os.tmpdir(), "bg3-harness-remote-cache-"));
+    try {
+      await expect(findBg3SavesInSteamRemoteCache(steamRoot, ["A"])).resolves.toEqual(new Set());
+      await mkdir(path.join(steamRoot, "userdata/1/1086940/remote/_SAVE_Public/Savegames/Story/A"), { recursive: true });
+      await mkdir(path.join(steamRoot, "userdata/2/1086940/remote/_SAVE_Public/Savegames/Story/B"), { recursive: true });
+      await writeFile(path.join(steamRoot, "userdata/1/1086940/remote/_SAVE_Public/Savegames/Story/C"), "not a directory");
+      await mkdir(path.join(steamRoot, "userdata/ac/1086940/remote/_SAVE_Public/Savegames/Story/D"), { recursive: true });
+      await expect(findBg3SavesInSteamRemoteCache(steamRoot, ["A", "B", "C", "D", ".."]))
+        .resolves.toEqual(new Set(["A", "B"]));
+      expect(describeBg3CreatedSavesInSteamRemoteCache(["A", "C"], new Set(["A"]), "/remote")).toBe(
+        ". Also present in Steam's local remote cache /remote, so they are Steam Cloud copies BG3 re-materialised at launch: A" +
+        ". Not present in Steam's local remote cache /remote: C",
+      );
+      expect(describeBg3CreatedSavesInSteamRemoteCache(["A"], new Set(["A"]), "/remote")).not.toContain("Not present");
+    } finally {
+      await rm(steamRoot, { recursive: true, force: true });
     }
   });
 });

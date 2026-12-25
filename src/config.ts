@@ -26,6 +26,8 @@ export interface Bg3HarnessConfig {
   protectedSaves: Bg3ProtectedSaves;
   modDiagnostics: readonly Bg3ModDiagnosticsSource[];
   steamRoot?: string;
+  /** Absolute path of the Steamworks `libsteam_api.so` the Steam Cloud helper loads. */
+  steamApiLibrary?: string;
   workRoot: string;
 }
 
@@ -160,7 +162,7 @@ function scenario(value: unknown, index: number): Bg3TestScenarioDefinition {
 export function parseHarnessConfig(value: unknown, workRoot: string, environment: NodeJS.ProcessEnv = {}): Bg3HarnessConfig {
   const root = object(value, "config");
   onlyKeys(root, [
-    "$schema", "harnessModUuid", "steamRoot", "protectedSaves", "mods", "preloadModuleUuids",
+    "$schema", "harnessModUuid", "steamRoot", "steamApiLibrary", "protectedSaves", "mods", "preloadModuleUuids",
     "modDiagnostics", "allowedRuntimeSaveIds", "runtimeFixtures", "scenarios",
   ], "config");
   const protectedSaves = root.protectedSaves === undefined ? { ids: [], prefixes: [] } : (() => {
@@ -182,6 +184,13 @@ export function parseHarnessConfig(value: unknown, workRoot: string, environment
   });
   const steamRoot = environment.BG3_HARNESS_STEAM_ROOT
     ?? (root.steamRoot === undefined ? undefined : string(root.steamRoot, "steamRoot"));
+  const configuredSteamApiLibrary = root.steamApiLibrary === undefined
+    ? undefined
+    : string(root.steamApiLibrary, "steamApiLibrary");
+  if (configuredSteamApiLibrary !== undefined && !path.isAbsolute(configuredSteamApiLibrary)) {
+    fail("steamApiLibrary must be an absolute path");
+  }
+  const steamApiLibrary = environment.BG3_STEAM_API_LIBRARY || configuredSteamApiLibrary;
   return {
     catalog: {
       harnessModUuid: root.harnessModUuid === undefined ? BG3_HARNESS_MOD_UUID : string(root.harnessModUuid, "harnessModUuid"),
@@ -197,6 +206,7 @@ export function parseHarnessConfig(value: unknown, workRoot: string, environment
     protectedSaves,
     modDiagnostics,
     ...(steamRoot === undefined ? {} : { steamRoot }),
+    ...(steamApiLibrary === undefined ? {} : { steamApiLibrary }),
     workRoot,
   };
 }
