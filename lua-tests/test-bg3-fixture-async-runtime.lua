@@ -464,6 +464,38 @@ do
     assert(#single.Targets == 1 and single.Targets[1].Target == destination, "Single request builder changed")
 end
 print("BG3 multi-target fixture: " .. multiCases .. " cases passed")
+-- A teleportation of another creature names the place first and the creature in Target2.
+do
+    local position, cases = Osi.GetPosition, 0
+    Osi.GetPosition = function(id) assert(id == TARGET); return 4, 1, 7 end
+    local function teleport(kind, place)
+        cases = cases + 1
+        fixture = reset(); caster.SpellCastIsCasting = nil
+        Ext.Stats.Get = function() return { SpellType = kind } end
+        local before = #castRequests
+        local called = pcall(fixture.CastTeleport, fixture, ACTOR, "KnownSpell", TARGET, place)
+        advance(now + 400)
+        close()
+        return called, castRequests[before + 1]
+    end
+    local called, request = teleport("Teleportation")
+    local aim = request.Targets[1]
+    assert(called and #errors == 0 and request.Caster == caster and request.RequestGuid ~= nil and request.CastOptions[1] == "FromClient")
+    assert(#request.Targets == 1 and aim.TargetingType == "Teleportation" and aim.Target == nil and aim.Target2.Target == destination)
+    assert(aim.Position[1] == 4 and aim.Position[2] == 1 and aim.Position[3] == 7, "the creature does not stay where it is")
+    _, request = teleport("Teleportation", { 9, 2, 3 })
+    assert(request.Targets[1].Position[1] == 9 and request.Targets[1].Target2.Target == destination)
+    called, request = teleport("Target")
+    assert(called and request == nil and #errors == 1, "another type of spell was sent as a teleportation")
+    called, request = teleport("Teleportation", { 9, 2 })
+    assert(not called and request == nil, "a place of two coordinates was accepted")
+    -- CastSpell would name the creature in the wrong place, so it still refuses one.
+    fixture = reset(); local before = #castRequests
+    fixture:CastSpell(ACTOR, "KnownSpell", TARGET); advance(now + 400); close()
+    assert(#castRequests == before and #errors == 1, "CastSpell sent a teleportation")
+    Osi.GetPosition, Ext.Stats.Get = position, function() return { SpellType = "Target" } end
+    print("BG3 teleport request: " .. cases + 1 .. " cases passed")
+end
 -- A CreateAt character reads Constitution 0 at first. A passive added then ends as two
 -- Passive entities with doubled boosts, and boosts always arrive after HasPassive reads 1.
 do

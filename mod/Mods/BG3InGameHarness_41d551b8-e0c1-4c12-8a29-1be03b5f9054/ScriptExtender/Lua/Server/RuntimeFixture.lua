@@ -47,6 +47,17 @@ function RuntimeFixture.BuildCastRequestTargets(caster, destinations, spellId, t
     return { Caster = caster, Spell = spellId, CastOptions = { "FromClient" }, Targets = targets }
 end
 
+-- A Teleportation that moves another creature (TeleportSelf "No"), such as Teleportation_Revivify. The
+-- player picks that creature first, but the request holds the PLACE in its own target and the creature
+-- in Target2. BG3 judges Target2 with OriginTargetConditions and the place with TargetConditions, and
+-- answers InvalidTarget when Target2 names no creature.
+function RuntimeFixture.BuildTeleportRequest(caster, creature, place, spellId)
+    return {
+        Caster = caster, Spell = spellId, CastOptions = { "FromClient" },
+        Targets = { { Position = place, TargetingType = "Teleportation", Target2 = { Target = creature } } }
+    }
+end
+
 -- Queues one cast request. Every cast a scenario sends goes through here, so that it has a GUID of
 -- its own, as each cast of a player or of the AI has. BG3 stores the damage that a reaction
 -- reduces or resists by that GUID: under the null one the reaction is accepted, its functors run
@@ -387,7 +398,8 @@ end
 -- answer CantCast, so the request uses the one entry BG3 can cast now, and a
 -- caller may name the grant's SourceType. Without one castable entry the first
 -- match is sent, as before, and the log lists every entry.
-local function grantedSpell(caster, spell, options)
+-- `teleports` asks for a Teleportation, which only CastTeleport can send.
+local function grantedSpell(caster, spell, options, teleports)
     local sourceType = castOptions(options).SourceType
     local matches = {}
     for _, entry in pairs(caster.SpellBook.Spells) do
@@ -419,7 +431,9 @@ local function grantedSpell(caster, spell, options)
     local spellId = Ext.Types.Serialize(chosen.Id)
     local definition = Ext.Stats.Get(spell)
     local targetingType = definition ~= nil and tostring(definition.SpellType) or nil
-    if targetingType ~= "Target" and targetingType ~= "Shout" and targetingType ~= "Projectile" then
+    local supported = targetingType == "Target" or targetingType == "Shout" or targetingType == "Projectile"
+    if teleports then supported = targetingType == "Teleportation" end
+    if not supported then
         error("Fixture does not support this spell target type: " .. tostring(targetingType))
     end
     return spellId, targetingType
@@ -717,6 +731,29 @@ function RuntimeFixture.Create(context)
             if destination == nil then error("Fixture cast target no longer exists") end
             local spellId, targetingType = grantedSpell(caster, spell, options)
             RuntimeFixture.SendCastRequest(RuntimeFixture.BuildCastRequest(caster, destination, spellId, targetingType), options)
+            yieldTurnTo(actor)
+        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS)
+    end
+
+    -- Moves `creature` to `position`, or leaves it where it is without one, as Revivify does with a body.
+    function scope:CastTeleport(actor, spell, creature, position, options)
+        requireOpen()
+        actor, creature = requireActor(actor), requireActor(creature)
+        if #identifiers({ spell }, "Spell") ~= 1 then
+            error("Fixture teleport requires one spell identifier")
+        end
+        castOptions(options)
+        if position ~= nil and (type(position) ~= "table" or #position ~= 3
+            or not (isFinite(position[1]) and isFinite(position[2]) and isFinite(position[3]))) then
+            error("Fixture teleport position requires three finite coordinates")
+        end
+        self:WaitUntil("Caster completed previous action", castReady(actor, spell, options, settled, { creature }), function()
+            local moved = Ext.Entity.Get(creature)
+            if moved == nil then error("Fixture teleport creature no longer exists") end
+            local place = position and { position[1], position[2], position[3] } or { Osi.GetPosition(creature) }
+            local caster = Ext.Entity.Get(actor)
+            local spellId = grantedSpell(caster, spell, options, true)
+            RuntimeFixture.SendCastRequest(RuntimeFixture.BuildTeleportRequest(caster, moved, place, spellId), options)
             yieldTurnTo(actor)
         end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS)
     end
