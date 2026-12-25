@@ -121,12 +121,28 @@ pnpm bg3:test --scenarios-file ids.txt [--display headless|visible] [--max-sessi
 - **Reused worlds.** With `--reuse-world`, a scenario may go on in the world the previous one left instead of reloading the save. See [Reusing the loaded world](#reusing-the-loaded-world).
 - **Campaign sessions.** With `--campaign-sessions`, scenarios that create a new campaign and discard it (`discard-campaign`) and need the same mods, in the same order, share one BG3. Those with another list of mods share another. After each campaign the client opens the game menu, returns to the main menu, accepts only the prompt that leaves the campaign and starts the next one. It loads and saves nothing. If the return fails, the runner closes that BG3 and, with `--relaunch-after-crash`, plays the rest in a new one. Campaigns that create a test fixture keep their own launch.
 - **Fast intro.** With `--fast-intro`, also valid with `--scenario`, new campaigns skip the spoken lines around the wake-up answer. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
-- **Campaigns that never started.** If BG3 stops on the way to the world (`campaign-start-message-box`, `campaign-start-stalled`, `movie-skip-timeout`, `ui-defer-stalled` or a client that never answers from the main menu), the scenario was not judged. The runner prints `NOT-STARTED` or `RETRY`, and with `--relaunch-after-crash` the scenario goes once more in another launch.
+- **Campaigns that never started.** If BG3 stops on the way to the world (`campaign-start-message-box`, `campaign-start-stalled`, `movie-skip-timeout`, `ui-defer-stalled`, a client that never answers from the main menu or the crash of [`campaign-level-map-race`](#when-bg3-closes-by-itself)), the scenario was not judged. The runner prints `NOT-STARTED` or `RETRY`, and with `--relaunch-after-crash` the scenario goes once more in another launch.
 - **Evidence.** Each run is archived under `.cache/bg3-test-runs/<runId>/` with a `session.json` (session, position, launch run, previous run). Each session writes `.cache/bg3-test-sessions/<sessionId>.json`.
 
 Each session run also prints `WORLD <id>: ...`, the world its result was taken in: `fresh load`, `new campaign`, or `reused after N since the load`.
 
 Before arming each later run, the runner checks again that the owned BG3 is alive and alone, that no save changed since the launch, that the fixture `.lsv` still has its catalog hash and that the previous load completed. It extends the lock quarantine and the display rule watchdog under the same owner, writes the new arm, and only then writes the reload request. The old server state reloads only for the next arm of its own session (same session, launch run and save, one position later, naming it as the previous run), only after its own result is persisted and only while autosave is disabled. A recreated server state never runs a session run that already started.
+
+### When BG3 closes by itself
+
+If BG3 left a crash dump, the error of the run says what is in it: the file, the module and the offset of the instruction that failed, and the address that it could not read or write.
+
+```text
+ERROR runtime: BG3 exited before the Server result was available: CrashDump - <date>.dmp (read of 0x78 at bg3_dx11.exe+0x1fb6265)
+```
+
+The offset belongs to one build of the game. A dump that is cut short, or whose instruction lies outside every module, is named without the rest.
+
+One crash is told apart because it says nothing about the scenario. A mod that skips the tutorial by asking for the next level can do so while the client still prepares the first one. The client then hears that both levels were loaded in one update and starts to read the world map files of each. BG3 has one slot for such a batch and does not cancel the first, so when that one finishes at the wrong moment it clears the slot of the second, and BG3 reads through null and closes. Any player with such a mod runs the same risk. The run ends with `campaign-level-map-race`, which counts as a campaign that never started, and with `--relaunch-after-crash` the campaign goes once more. A second such crash of the same campaign is an error.
+
+The runner does not trust the address, which every patch moves. It accepts a read of `0x18` in `bg3.exe` or `bg3_dx11.exe`, from the same build as the file on disk, only when the code of the function that failed is the one it knows. After a patch that changes that function the crash is an ordinary `ERROR runtime` again.
+
+What is known: the crash was seen in 2 of 366 campaigns of the private project (BG3 4.1.1.7854485, Script Extender 33.0.0.0). The cause is read in the executable and not provoked. The reader of this repository recognizes the dumps of both and none of six others, two of which name their instruction. The repeat has only run in the offline tests, with a fake platform.
 
 ### Reusing the loaded world
 

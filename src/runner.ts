@@ -15,6 +15,7 @@ import {
 import {
   BG3_CAMPAIGN_CLIENT_NOT_READY,
   BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS,
+  bg3CampaignCrashCode,
   bg3CampaignNeverStarted,
 } from "./campaign-start.js";
 import { describeBg3TestError } from "./errors.js";
@@ -496,6 +497,13 @@ export async function runBg3Test(
       if (error instanceof Bg3TestProtocolError) {
         shouldArchive = true;
         platform.writeOutput(`ERROR invalid-result: ${error.message}`);
+        return 1;
+      }
+      const crashCode = scenario.launch.kind === "character-creation" ? bg3CampaignCrashCode(error) : undefined;
+      if (crashCode !== undefined) {
+        shouldArchive = true;
+        platform.writeOutput(`NOT-STARTED ${scenario.id}: ${crashCode}; the scenario was not judged: ${describeBg3TestError(error)}`);
+        onNeverStarted?.(crashCode);
         return 1;
       }
       throw error;

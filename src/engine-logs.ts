@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { chmod, copyFile, lstat, mkdir, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { constants, createReadStream } from "node:fs";
+import { Bg3NativeCrashError, readBg3NativeCrash, type Bg3NativeCrash } from "./crash-dump.js";
+
+const DUMP_READ_ATTEMPTS = 9;
+const DUMP_READ_INTERVAL_MS = 250;
 
 interface LogRoot {
   directory: string;
@@ -73,6 +78,8 @@ export interface Bg3EngineLogArchive {
   assertNoCrash(): Promise<void>;
   /** Name of a non-empty crash dump written during this launch, without waiting for it to settle. */
   crashObserved(): Promise<string | undefined>;
+  /** What that dump says once BG3 is gone. Waits up to 2 s for a dump that is still being written. */
+  nativeCrash(): Promise<Bg3NativeCrash | undefined>;
 }
 
 /** Captures this launch's new logs and changed, fixed-name diagnostics. */
@@ -104,6 +111,9 @@ export async function prepareBg3EngineLogArchive(
   const previous = new Map((await listLogs(roots)).map((file) => [file.identity, file.version]));
   const belongsToLaunch = (file: LogFile): boolean => !previous.has(file.identity)
     || ((file.kind === "extender-crash" || file.kind === "mod-diagnostics") && previous.get(file.identity) !== file.version);
+  const writtenCrash = async (): Promise<LogFile | undefined> =>
+    (await listLogs(roots.filter(isCrash))).find((file) => belongsToLaunch(file) && file.bytes > 0);
+  const binDirectory = path.join(gameRoot, "bin");
   let crashObservation: { identity: string; firstSeen: number; lastChange: number; version: string } | undefined;
   return {
     async assertNoCrash() {
@@ -119,13 +129,25 @@ export async function prepareBg3EngineLogArchive(
         // Allow the crash writer to finish before cleanup terminates this BG3 PID.
         const settled = crash.bytes > 0 && observedAt - crashObservation.lastChange >= 500;
         if (!settled && observedAt - crashObservation.firstSeen < 5000) return;
-        throw new Error(crash.bytes === 0
-          ? `BG3 launch produced an empty crash dump marker; native crash unconfirmed: ${crash.name}`
-          : `BG3 crashed during this launch: ${crash.name}`);
+        if (crash.bytes === 0) {
+          throw new Error(`BG3 launch produced an empty crash dump marker; native crash unconfirmed: ${crash.name}`);
+        }
+        throw new Bg3NativeCrashError("BG3 crashed during this launch", await readBg3NativeCrash(crash.path, binDirectory));
       }
     },
     async crashObserved() {
-      return (await listLogs(roots.filter(isCrash))).find((file) => belongsToLaunch(file) && file.bytes > 0)?.name;
+      return (await writtenCrash())?.name;
+    },
+    async nativeCrash() {
+      // The leader of BG3 can be gone while a thread still writes the dump.
+      for (let attempt = 1; ; attempt += 1) {
+        const file = (await listLogs(roots.filter(isCrash))).find(belongsToLaunch);
+        if (file === undefined) return undefined;
+        const written = await writtenCrash();
+        const crash = written === undefined ? undefined : await readBg3NativeCrash(written.path, binDirectory);
+        if (crash?.fault !== undefined || attempt >= DUMP_READ_ATTEMPTS) return crash;
+        await setTimeout(DUMP_READ_INTERVAL_MS);
+      }
     },
     async archive(destination) {
       const evidence: { file: string; sha256: string; bytes: number }[] = [];

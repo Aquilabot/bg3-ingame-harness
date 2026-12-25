@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import {
   BG3_CAMPAIGN_CLIENT_NOT_READY,
   BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS,
+  bg3CampaignCrashCode,
   bg3CampaignNeverStarted,
 } from "./campaign-start.js";
 import { describeBg3TestError } from "./errors.js";
@@ -675,6 +676,7 @@ async function runSession(
     }
   } catch (error) {
     let code: string;
+    const crashCode = campaign ? bg3CampaignCrashCode(error) : undefined;
     if (error instanceof Bg3UnsafeStateError) {
       unsafe = true;
       code = "unsafe-state";
@@ -693,8 +695,8 @@ async function runSession(
       code = "invalid-protocol";
       platform.writeOutput(`ERROR invalid-protocol: ${error.message}`);
     } else {
-      code = "runtime";
-      platform.writeOutput(`ERROR runtime: ${describeBg3TestError(error)}`);
+      code = crashCode ?? "runtime";
+      platform.writeOutput(`ERROR ${code}: ${describeBg3TestError(error)}`);
     }
     endReason = code;
     if (current !== undefined && error instanceof CampaignNotReadyError) {
@@ -707,7 +709,12 @@ async function runSession(
       } else {
         attempt.status = "error";
         attempt.errorCode = code;
-        if (attempt.scenariosSinceLoad === undefined) {
+        if (crashCode !== undefined) {
+          if (repeatsFailedStart(current, crashCode, platform)) {
+            attempt.retried = true;
+            queue.unshift(current);
+          }
+        } else if (attempt.scenariosSinceLoad === undefined) {
           current.status = "error";
           current.errorCode = code;
         } else if (interrupted || unsafe) {

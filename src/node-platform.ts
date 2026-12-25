@@ -84,6 +84,7 @@ import {
 } from "./steam-cloud.js";
 import { clearBg3ModCrashSanityCheck } from "./crash-sanity.js";
 import { withRunLockGuard } from "./run-lock-guard.js";
+import { Bg3NativeCrashError } from "./crash-dump.js";
 import { prepareBg3EngineLogArchive, type Bg3EngineLogArchive, type Bg3ModDiagnosticsSource } from "./engine-logs.js";
 import { waitForBg3ExitAfterLostValidation } from "./process-exit.js";
 import { archiveBg3LaunchEvidence, createBg3LauncherObservation, type Bg3LauncherObservation } from "./launcher-observation.js";
@@ -2949,7 +2950,9 @@ export function createNodeBg3TestPlatform(
     const current = await readProcessIdentity(launch.processIdentity.pid);
     if (current?.startTimeTicks !== launch.processIdentity.startTimeTicks) {
       await launch.windowDiagnostics?.capture("terminal-observation", "process-identity-unavailable");
-      throw new Error(message);
+      // BG3 usually goes before its dump settles, so the crash is told here and not by assertNoCrash.
+      const crash = await engineLogArchives.get(launch.runId)?.nativeCrash();
+      throw crash === undefined ? new Error(message) : new Bg3NativeCrashError(message, crash);
     }
   }
 

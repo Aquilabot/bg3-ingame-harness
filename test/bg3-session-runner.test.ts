@@ -7,6 +7,7 @@ import {
   type Bg3TestPlatform,
 } from "../src/platform.js";
 import { Bg3TestProtocolError, type Bg3TestArm, type Bg3TestCommand } from "../src/protocol.js";
+import { Bg3NativeCrashError } from "../src/crash-dump.js";
 import { runBg3Test } from "../src/runner.js";
 import { bg3ResultAllowsSessionToContinue, planBg3SessionUnits } from "../src/session-runner.js";
 import { createBg3TestScenarioCatalog } from "../src/scenario-catalog.js";
@@ -1072,6 +1073,46 @@ describe("bg3:test --campaign-sessions", () => {
     expect(launches(fake)).toHaveLength(4);
     expect(fake.output.some((line) => line.startsWith("ERROR relaunch-limit: 3 relaunches in a row without a verdict"))).toBe(true);
     expect(fake.output.at(-1)).toBe("SUMMARY passed=0 failed=0 error=2 not-run=1");
+  });
+
+  const crash = (levelMapRace: boolean) => new Bg3NativeCrashError(
+    "BG3 exited before the Server result was available", { dump: "CrashDump - a.dmp", levelMapRace },
+  );
+
+  it("repeats a campaign that BG3 closed in its own race and keeps any other crash as an error", async () => {
+    const code = "campaign-level-map-race";
+    const race = fakePlatform({ readResultThrows: { 2: crash(true) } });
+    expect(await run([...three, "--continue-after-fail", "--relaunch-after-crash"], race)).toBe(0);
+    expect(race.output).toContain(`ERROR ${code}: BG3 exited before the Server result was available: CrashDump - a.dmp`);
+    expect(race.output).toContain(`RELAUNCH 1/3: 2 scenarios after ${code}`);
+    expect(race.records.map((record) => record.runs.map((entry) => [entry.scenarioId, entry.status, entry.retried ?? false]))).toEqual([
+      [[ids[0], "passed", false], [ids[1], "error", true], [ids[1], "not-run", false], [ids[2], "not-run", false]],
+      [[ids[1], "passed", false], [ids[2], "passed", false]],
+    ]);
+    expect(race.output.at(-1)).toBe("SUMMARY passed=3 failed=0 error=0 not-run=0");
+
+    const twice = fakePlatform({ readResultThrows: { 2: crash(true), 3: crash(true) } });
+    expect(await run([...three, "--relaunch-after-crash"], twice)).toBe(1);
+    expect(twice.output).toContain(`ERROR ${code}: the campaign of ${ids[1]} did not start in 2 launches; the scenario was not judged`);
+    expect(twice.output.at(-1)).toBe("SUMMARY passed=2 failed=0 error=1 not-run=0");
+
+    const other = fakePlatform({ readResultThrows: { 2: crash(false) } });
+    expect(await run([...three, "--relaunch-after-crash"], other)).toBe(1);
+    expect(other.output.some((line) => line.startsWith("RETRY "))).toBe(false);
+    expect(other.output.at(-1)).toBe("SUMMARY passed=2 failed=0 error=1 not-run=0");
+
+    const fixture = fakePlatform({ readResultThrows: { 1: crash(true) } });
+    expect(await run(["--scenarios", "core.runtime-smoke", "--relaunch-after-crash"], fixture)).toBe(1);
+    expect(fixture.output.some((line) => line.startsWith("RETRY "))).toBe(false);
+  });
+
+  it("repeats once a single campaign that BG3 closed in its own race", async () => {
+    const single = "example.campaign-saving";
+    const fake = fakePlatform({ readResultThrows: { 1: crash(true) } });
+    await run(["--scenarios", single, "--relaunch-after-crash"], fake);
+    expect(fake.output.filter((line) => line === `SINGLE ${single}`)).toHaveLength(2);
+    expect(fake.output.some((line) => line.startsWith(`NOT-STARTED ${single}: campaign-level-map-race`))).toBe(true);
+    expect(fake.calls).toContain("archive:run-1");
   });
 
   it("reports a campaign that never started as not run without --relaunch-after-crash", async () => {
