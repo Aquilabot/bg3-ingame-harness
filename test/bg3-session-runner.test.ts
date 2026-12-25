@@ -64,6 +64,8 @@ const sessionCatalog = createBg3TestScenarioCatalog({
     campaignScenario("example.campaign-saving", { savePolicy: "create-test-fixture" }),
     campaignScenario("example.campaign-saving-two", { savePolicy: "create-test-fixture" }),
     campaignScenario("example.campaign-other-mods", { mods: { ordered: [rulesMod, harnessMod, introSkipMod, exampleMod], present: [] } }),
+    campaignScenario("example.campaign-other-mods-two", { mods: { ordered: [rulesMod, harnessMod, introSkipMod, exampleMod], present: [] } }),
+    campaignScenario("example.campaign-other-order", { mods: { ordered: [harnessMod, rulesMod, introSkipMod, exampleMod], present: [] } }),
   ],
 });
 
@@ -942,6 +944,18 @@ describe("bg3:test --campaign-sessions", () => {
       "new-campaign:example.campaign-other-mods",
       "single:example.campaign-saving-two",
       "new-campaign:example.campaign-four",
+    ]);
+  });
+
+  it("lets the campaigns of each list of mods share a launch with each other only", () => {
+    const scenarios = [
+      "example.campaign-other-mods", ids[0]!, "example.campaign-other-order", "example.campaign-other-mods-two", ids[1]!,
+    ].map((id) => sessionCatalog.get(id)!);
+    const units = planBg3SessionUnits(scenarios, 20, true);
+    expect(units.map((unit) => unit.kind === "session" ? unit.entries.map((entry) => entry.scenario.id) : unit.kind)).toEqual([
+      ["example.campaign-other-mods", "example.campaign-other-mods-two"],
+      [ids[0], ids[1]],
+      ["example.campaign-other-order"],
     ]);
   });
 
