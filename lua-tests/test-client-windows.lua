@@ -63,6 +63,12 @@ test('refuses a box request that the client would leave without an answer', func
     end
     assert(#w.Sent == 0 and #w.Barriers == 0); w.Ask('message-box', 'a'); assert(#w.Sent == 1)
 end)
+test('a roll takes text handles and is outside a dialogue unless it says so', function()
+    local w = setup()
+    for _, changes in ipairs({ { dialogue = 'yes' }, { answers = 'h1' }, { answers = { 'Persuade them.' } } }) do assert(not pcall(w.Ask, 'roll', 'a', nil, changes)) end
+    w.Ask('roll'); assert(w.Sent[1].dialogue == false and #w.Sent[1].answers == 0)
+    w.Reply('HarnessRollWindow', { status = 'finished' }); assert(w.Heard[1][1].closed and w.Heard[1][2] == nil and w.Barriers[1]() == true and #w.Sent == 1)
+end)
 -- The client may only touch a window until the run is marked as finalizing, which follows the cleanup.
 test('the cleanup of a run that ends in the middle waits until the client has closed its window', function()
     local w = setup(); w.Ask('message-box'); w.Active = false

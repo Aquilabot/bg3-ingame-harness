@@ -304,6 +304,34 @@ The arguments of the events that a box raises, heard once each with the host sta
 
 So the driver only runs the command and has no option for the keys. The wait of five polls of 100 ms before an answer is part of those 600 ms.
 
+#### Rolls and the dialogue in front of them
+
+The `roll` step presses the roll window until the die has stopped and then its Continue, as a player would. With `dialogue = true` it first leads the open dialogue of the host to the roll:
+
+```lua
+Osi.QRY_StartDialog_Fixed(dialog, npc, host)
+context:DriveClientWindow("roll", "persuade", {
+    dialogue = true,
+    answers = { "h<handle of the answer with the roll>", "h<handle of an answer that leads to it>" }
+}, function(report, failure)
+    context:Assert("persuaded", failure == nil and report.result.Success == true, "The roll succeeded",
+        "success", failure or tostring(report.result and report.result.FinalResult))
+    context:Finish()
+end)
+```
+
+`answers` are the text handles that the driver may choose, the wanted one first; it takes each once. When none of them is on offer it takes the first answer that BG3 marks as a roll, and when there is none it gives up and lists what was offered. It leaves the dialogue of another character alone. For a roll that a script asks for with `Osi.RequestActiveRoll`, leave both options out. The dialogue is named by the ID of its resource in the DialogBank, not by the UUID inside its file. The driver chooses no bonus and does not touch the die: to hold the result, give the host a boost such as `MinimumRollResult(SkillCheck,20)` through the fixture. The dialogue stays open after its roll; `Osi.DialogRequestStop(npc)` ends it.
+
+`report.states` has one reading for each phase, with the difficulty class and the bonuses shown, `report.result` the reading at the result, and `report.answers` and `report.chosen` what the dialogue offered and what was taken. The file is `roll-window-<stepId>.json`.
+
+| Measured in the private project | Result | Versions |
+| --- | --- | --- |
+| Rolls inside a dialogue, one of them in Force Turn Based mode | 10 of 10 finished and closed | BG3 4.1.1.7854485 (Steam build 27290467), Script Extender 33.0.0.0 |
+| Rolls that a script asked for outside a dialogue | 2 of 2 | the same |
+| Time from the request to the closed window | 22 to 33 polls of 100 ms | the same |
+
+All of them needed only the commands of the window. The driver there also had a key to fall back on that no run ever used, so it is left out here. A window that its commands do not move ends the step with `roll-window-not-finished`.
+
 ### Fights, one turn at a time
 
 `CombatTurnClock` runs a real fight between the host and one NPC that it spawns, and hands you each turn. It spawns the NPC, makes the two hostile, ends turns only when you ask and takes everything back afterwards. Any combat event, cast or change of the two actors that you did not allow fails the run, so what a status or a passive did in a turn is not mixed with something else. The clock listens to nothing until your mod asks for it, once, in its server bootstrap. Call it after you register your own listeners, so that they have run when the clock hands over a turn:

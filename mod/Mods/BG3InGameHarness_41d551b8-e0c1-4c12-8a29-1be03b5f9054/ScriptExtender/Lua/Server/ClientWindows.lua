@@ -4,7 +4,26 @@
 -- A window that may still be open afterwards covers whatever runs next in this world: Left() says so,
 -- and the harness reloads instead (answerReuse of Server/TestHarness.lua).
 local Windows = {}
-local CHANNELS = { ["message-box"] = "HarnessMessageBox" }
+local CHANNELS = { roll = "HarnessRollWindow", ["message-box"] = "HarnessMessageBox" }
+-- What a driver needs from the scenario. The client says nothing to a request that it would not serve,
+-- and that would read as a window that got lost.
+local NEEDS = {
+    ["message-box"] = function(request)
+        if type(request.text) ~= "string" or #request.text == 0 or #request.text > 600
+            or request.answer ~= "yes" and request.answer ~= "no" then
+            error("A message box step requires the text of the box, up to 600 characters, and the answer yes or no")
+        end
+    end,
+    roll = function(request)
+        if request.dialogue == nil then request.dialogue = false end
+        if request.answers == nil then request.answers = {} end
+        local valid = type(request.dialogue) == "boolean" and type(request.answers) == "table" and #request.answers <= 16
+        for _, handle in ipairs(valid and request.answers or {}) do
+            valid = valid and type(handle) == "string" and handle:match("^h[%xg]+$") ~= nil and #handle <= 60
+        end
+        if not valid then error("A roll step requires dialogue as a boolean and up to 16 text handles as answers") end
+    end
+}
 -- The client answers before the deadline by itself. This is for an answer that never comes.
 local LATE_MS = 1500
 -- What a cancelled client may take to close its window: the steps of the scenario are over by then.
@@ -53,11 +72,7 @@ function Windows.Ask(context, kind, request, isActive, ready)
     if pending then error("Only one client window step may be active") end
     local userId = Osi.GetReservedUserID(request.actorUuid)
     if type(userId) ~= "number" or userId <= 0 then error("A client window step requires the player of the host") end
-    -- The client answers nothing to a request that it would not serve, and that reads as a lost window.
-    if kind == "message-box" and (type(request.text) ~= "string" or #request.text == 0 or #request.text > 600
-        or request.answer ~= "yes" and request.answer ~= "no") then
-        error("A message box step requires the text of the box, up to 600 characters, and the answer yes or no")
-    end
+    NEEDS[kind](request)
     if request.deadline - now() < 5000 then error("A client window step requires at least five seconds") end
     local step = { Context = context, Kind = kind, Request = request, UserId = userId, IsActive = isActive, Ready = ready }
     -- A run that ends in the middle leaves no driver behind that keeps pressing, and no window: the client
