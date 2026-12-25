@@ -224,7 +224,7 @@ The context passed to `Run` offers:
 - `Assert(id, passed, message, expected, actual)`, `Finish()`, `Error(code, message)`.
 - `Checkpoint(phase, fields)`: small diagnostic records kept even when the game crashes.
 - `Defer(callback)`: compensation run in reverse order during cleanup. `DeferCheck(label, predicate)` waits up to 5 s for asynchronous cleanup; a predicate that returns `false, "what is still there"` has that text in the error when the time is up. `BeforeCleanup(label, predicate)` holds compensations for up to 20 s until a pending task closes; its predicate may return `true, { Fault = "reason" }` to release them and still fail the run. When the scenario had already failed, that error stays first in the result and the cleanup failure is added behind it. All three also work in campaigns that are discarded.
-- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastTeleport`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `WhenSized`, `WhenSighted`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `LendHost`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
+- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastTeleport`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `WhenSized`, `WhenSighted`, `EndCombatTurn`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `LendHost`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
 - `OwnsActor(actor)` and `OwnedCharacters()`: what the fixtures of this run spawned.
 - `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
 - `WaitForIntro(actor, ready)`: in a new campaign, waits until its opening dialogues are over. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
@@ -453,6 +453,24 @@ Times measured in the private project:
 | A new summon shows -1 of -1 hit points until its stats arrive | 76 and 99 ms, two runs | an earlier build, Script Extender v32 |
 
 The wait until the NPC has stayed unchanged for 600 ms and the settings above are new in this repository: only the offline tests have run them.
+
+#### The turn of a player that you made
+
+The clock ends the turns of its own fight. In a fight that your scenario drives by itself, use the fixture:
+
+```lua
+fixture:EndCombatTurn({ fighter, cleric }, function()
+    -- BG3 has closed both turns.
+end)
+```
+
+It takes one UUID or a list of creatures whose turn is open. The host and an NPC get `Osi.EndTurn`. For an actor that `Osi.MakePlayer` converted that call only writes `TurnActionsCompleted` and the turn stays open: it ended none of 19 such turns. So the fixture writes `RequestedEndTurn` in `TurnBased` and replicates it, which ended those 19 turns and 19 more with one request each.
+
+Players that follow each other in the order share one place. Their turns open together, and BG3 keeps all of them until each one has asked for the end. In two runs only one of two players asked, and its turn was still open after ten requests. In a third run both asked and both turns closed. `TurnBased` of a player held like this has `IsActiveCombatTurn`, `TurnActionsCompleted` and `RequestedEndTurn` true and `ActedThisRoundInCombat` false. So name all of them in one call, or put a foe between them in the order, which gave each one a turn of its own in the run that tried it.
+
+A turn that is still open after 15 s (or the milliseconds of a third argument) ends the run, and the error names what holds it: who shares the place, a reaction window without an answer or a cast that did not end.
+
+These runs are from the private project (BG3 4.1.1.7854485, Script Extender 33.0.0.0). The method of the fixture is new here and has only run in the offline tests.
 
 ### Helpers for the rules of a mod
 

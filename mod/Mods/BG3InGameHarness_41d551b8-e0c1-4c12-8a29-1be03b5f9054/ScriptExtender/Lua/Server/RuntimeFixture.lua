@@ -1045,6 +1045,24 @@ function RuntimeFixture.Create(context)
         end, { target })
     end
 
+    -- Ends the open combat turn of `actors`, a UUID or a list of them, and calls ready() once BG3 has
+    -- closed them all (CombatTurnEnd.lua). Name every player that shares the place of another one.
+    function scope:EndCombatTurn(actors, ready, timeoutMs)
+        requireOpen()
+        local turns, list = Mods.BG3InGameHarness.CombatTurnEnd, {}
+        for index, actor in ipairs(type(actors) == "table" and actors or { actors }) do list[index] = requireActor(actor) end
+        if #list == 0 or #list > 16 or type(ready) ~= "function" then
+            error("Fixture turn end requires 1 to 16 UUIDs and a callback")
+        end
+        for _, actor in ipairs(list) do
+            if not turns.Open(actor) then error("Fixture actor has no open combat turn: " .. actor) end
+        end
+        timeoutMs = timeoutMs or turns.LIMIT_MS
+        local request = turns.Request(list, timeoutMs)
+        -- The request ends the wait first, because its error names what holds the turn.
+        scope:WaitUntil("Combat turn ended", function() return request:Poll() end, ready, timeoutMs + 1000)
+    end
+
     function scope:EndForceTurnBasedTurn(actor)
         requireOpen()
         actor = requireActor(actor)
