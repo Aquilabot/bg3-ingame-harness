@@ -4,7 +4,7 @@
 -- A window that may still be open afterwards covers whatever runs next in this world: Left() says so,
 -- and the harness reloads instead (answerReuse of Server/TestHarness.lua).
 local Windows = {}
-local CHANNELS = { roll = "HarnessRollWindow", ["message-box"] = "HarnessMessageBox" }
+local CHANNELS = { roll = "HarnessRollWindow", examine = "HarnessExamine", ["message-box"] = "HarnessMessageBox" }
 -- What a driver needs from the scenario. The client says nothing to a request that it would not serve,
 -- and that would read as a window that got lost.
 local NEEDS = {
@@ -13,6 +13,10 @@ local NEEDS = {
             or request.answer ~= "yes" and request.answer ~= "no" then
             error("A message box step requires the text of the box, up to 600 characters, and the answer yes or no")
         end
+    end,
+    examine = function(request)
+        request.targetUuid = Mods.BG3InGameHarness.EntityIdentity.Canonical(request.targetUuid)
+        if request.targetUuid == nil then error("An examine step requires the character to read as targetUuid") end
     end,
     roll = function(request)
         if request.dialogue == nil then request.dialogue = false end

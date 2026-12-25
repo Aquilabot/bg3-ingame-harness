@@ -24,18 +24,14 @@ function M.New(channelName, driver, options)
 
     local kinds = setmetatable({}, { __mode = 'k' })
     -- An object whose properties can only be read inside the UI update.
-    -- writable names the properties that a driver may set.
-    function w.Object(kind, fields, writable)
+    function w.Object(kind, fields)
         local object = setmetatable({}, { __index = function(_, name)
             assert(insideUi, 'Noesis read outside the UI update: ' .. tostring(name))
             local value = fields[name]
             if type(value) == 'function' and name:match('^[a-z]') == nil and not (name == 'Resource' or name == 'VisualChild' or name == 'CanExecute'
                 or name == 'Execute' or name == 'TypeInfo' or name == 'GetProperty') then return value() end
             return value
-        end, __newindex = function(_, name, value)
-            assert(insideUi and writable and writable[name], 'Property ' .. tostring(name) .. ' is not written by a driver')
-            fields[name] = value
-        end,
+        end, __newindex = function(_, name) error('Property ' .. tostring(name) .. ' is not written by a driver') end,
             __tostring = function() return kind .. ' ' .. tostring(fields) end })
         kinds[object] = kind
         return object
@@ -49,12 +45,12 @@ function M.New(channelName, driver, options)
                 if effect then effect(parameter) end
             end })
     end
-    function w.Visual(kind, fields, children, writable)
+    function w.Visual(kind, fields, children)
         children = children or {}
         fields.VisualChildrenCount = #children
         fields.VisualChild = function(_, index) return children[index] end
         fields.Resource = function(_, name) return name == 'TrueValue' and TRUE or name == 'FalseValue' and FALSE or nil end
-        return w.Object(kind, fields, writable)
+        return w.Object(kind, fields)
     end
     function w.Count(name) local n = 0; for _, call in ipairs(w.Calls) do if call.Name == name then n = n + 1 end end return n end
 

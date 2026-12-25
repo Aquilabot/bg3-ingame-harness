@@ -69,6 +69,14 @@ test('a roll takes text handles and is outside a dialogue unless it says so', fu
     w.Ask('roll'); assert(w.Sent[1].dialogue == false and #w.Sent[1].answers == 0)
     w.Reply('HarnessRollWindow', { status = 'finished' }); assert(w.Heard[1][1].closed and w.Heard[1][2] == nil and w.Barriers[1]() == true and #w.Sent == 1)
 end)
+test('an examine step names its character by the canonical id', function()
+    local w = setup()
+    Mods = { BG3InGameHarness = { EntityIdentity = dofile(ROOT .. 'Server/EntityIdentity.lua') } }
+    assert(not pcall(w.Ask, 'examine', 'a', nil, { targetUuid = 'nobody' }))
+    w.Ask('examine', 'a', nil, { targetUuid = 'Goblin_ABCDEF00-1111-4111-8111-111111111111' })
+    assert(w.Sent[1].targetUuid == 'abcdef00-1111-4111-8111-111111111111')
+    w.Reply('HarnessExamine', { status = 'read', report = { model = {} } }); assert(w.Heard[1][1].model and w.Windows.Left() == nil)
+end)
 -- The client may only touch a window until the run is marked as finalizing, which follows the cleanup.
 test('the cleanup of a run that ends in the middle waits until the client has closed its window', function()
     local w = setup(); w.Ask('message-box'); w.Active = false

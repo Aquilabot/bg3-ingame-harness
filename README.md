@@ -332,6 +332,20 @@ end)
 
 All of them needed only the commands of the window. The driver there also had a key to fall back on that no run ever used, so it is left out here. A window that its commands do not move ends the step with `roll-window-not-finished`.
 
+#### What Examine shows of a creature
+
+```lua
+context:DriveClientWindow("examine", "goblin", { targetUuid = goblin }, function(report, failure)
+    local model = report and report.model
+    context:Assert("fire-shown", failure == nil and model.resistances[1].DamageType == "Fire", "Examine shows the resistance", "Fire", failure)
+    context:Finish()
+end)
+```
+
+This step reads the view model of the creature on the client: `Name`, `race`, `health`, `resistances`, `statuses` and `passives`. It opens no window. `resistances` lists only the damage types with something other than `None`, as `Resistant`, `Immune` or `Vulnerable`. The file is `examine-<stepId>.json` and also has the names that the types of the game declare.
+
+In the private project it read the creature in 8 of 8 trials (BG3 4.1.1.7854485, Steam build 27290467, Script Extender 33.0.0.0). A script never opened the Examine window itself: the event and the bound key of the game were tried three times in each trial without a result, so that part is not here. That the window shows an object of the same type is read in the interface files of the game, not measured. The view model has no member for condition immunities.
+
 ### Fights, one turn at a time
 
 `CombatTurnClock` runs a real fight between the host and one NPC that it spawns, and hands you each turn. It spawns the NPC, makes the two hostile, ends turns only when you ask and takes everything back afterwards. Any combat event, cast or change of the two actors that you did not allow fails the run, so what a status or a passive did in a turn is not mixed with something else. The clock listens to nothing until your mod asks for it, once, in its server bootstrap. Call it after you register your own listeners, so that they have run when the clock hands over a turn:
