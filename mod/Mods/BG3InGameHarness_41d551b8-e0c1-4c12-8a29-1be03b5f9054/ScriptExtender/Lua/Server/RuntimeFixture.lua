@@ -27,6 +27,8 @@ local FRESH_POLLS = 6
 -- made before that ignores it, so the creatures the cast names count as well: what pins their
 -- save or their Armor Class.
 local CHANGED_MS = 600
+-- What a mod changes on a caster holds its cast too, this long at most (CasterQuiet.lua).
+local CASTER_LIMIT_MS = 4000
 
 -- Construct the existing request without sending it. Diagnostics use this same
 -- table to observe supplied fields, without guessing native defaults.
@@ -450,6 +452,7 @@ RuntimeFixture.GrantedSpell = grantedSpell
 -- A created avatar also waits for `settled`, which covers a spell that was already listed.
 local function castReady(actor, spell, options, settled, targets)
     local sourceType, idlePolls, listed, appeared = castOptions(options).SourceType, 0, 0, false
+    local wait = {}
     return function()
         local caster = Ext.Entity.Get(actor)
         if caster == nil then error("Fixture caster no longer exists") end
@@ -459,9 +462,10 @@ local function castReady(actor, spell, options, settled, targets)
                 and (sourceType == nil or enumText(entry.Id.SourceType) == sourceType) then known = true break end
         end
         listed = known and listed + 1 or 0
-        local rested = known and settled(actor, spell, targets)
+        local rested = known and settled(actor, spell, targets, wait)
         appeared = appeared or not known
-        if caster.SpellCastIsCasting ~= nil then return false end
+        -- The limit of the wait counts from the end of the cast that is still running.
+        if caster.SpellCastIsCasting ~= nil then wait.Since = nil return false end
         idlePolls = idlePolls + 1
         if not known then return (idlePolls - 1) * POLL_MS >= SPELLBOOK_WAIT_MS end
         return rested and (not appeared or (listed - 1) * POLL_MS >= UNLOCKED_MS)
@@ -539,7 +543,7 @@ function RuntimeFixture.Create(context)
         error("Runtime fixture requires a scenario cleanup context")
     end
 
-    local closed = false
+    local closed, quiet = false, nil
     local undo = {}
     local createdActors = {}
     local timers = {}
@@ -555,6 +559,7 @@ function RuntimeFixture.Create(context)
             return
         end
         closed = true
+        if quiet ~= nil then quiet.Close() end
         for timer in pairs(timers) do
             pcall(Ext.Timer.Cancel, timer)
         end
@@ -571,6 +576,10 @@ function RuntimeFixture.Create(context)
             error(table.concat(errors, "; "))
         end
     end)
+
+    -- What a mod changes on a caster. An offline test of your own may load the fixture without it.
+    quiet = Mods.BG3InGameHarness.CasterQuiet
+    if quiet ~= nil then quiet.Open() end
 
     local function remember(label, callback)
         table.insert(undo, { Label = label, Callback = callback })
@@ -589,10 +598,12 @@ function RuntimeFixture.Create(context)
     local function changed(actor)
         return changedAt[actor] ~= nil and Ext.Timer.MonotonicTime() - changedAt[actor] < CHANGED_MS
     end
-    local function settled(actor, spell, targets)
+    local function settled(actor, spell, targets, wait)
         local arrived = arrivedAt[actor .. "|" .. spell]
         local waits = changed(actor) or arrived ~= nil and Ext.Timer.MonotonicTime() - arrived < UNLOCKED_MS
         for _, target in ipairs(targets or {}) do waits = waits or changed(target) end
+        -- Asked in every poll, so that it sees what changes while something else holds the request.
+        waits = quiet ~= nil and quiet.Restless(actor, spell, wait, CASTER_LIMIT_MS) or waits
         if waits and (Osi.IsInCombat(actor) ~= 1 or Osi.IsPlayer(actor) == 1) then return false end
         if context.CreatedAvatar == nil or EntityIdentity.Canonical(context.CreatedAvatar) ~= actor then return true end
         local read, weapon = pcall(function() return EntityIdentity.Canonical(Osi.GetEquippedItem(actor, "Melee Main Weapon")) end)
@@ -698,8 +709,9 @@ function RuntimeFixture.Create(context)
     end
 
     local function whenSettled(actor, spell, send, targets)
-        if settled(actor, spell, targets) then send(); return end
-        scope:WaitUntil("Spell of the avatar settled", function() return settled(actor, spell, targets) end, send, READINESS_TIMEOUT_MS)
+        local wait = {}
+        if settled(actor, spell, targets, wait) then send(); return end
+        scope:WaitUntil("Caster settled", function() return settled(actor, spell, targets, wait) end, send, READINESS_TIMEOUT_MS)
     end
 
     -- For a scenario that builds its own request: send() runs when a cast of the fixture would leave,
@@ -732,7 +744,7 @@ function RuntimeFixture.Create(context)
             local spellId, targetingType = grantedSpell(caster, spell, options)
             RuntimeFixture.SendCastRequest(RuntimeFixture.BuildCastRequest(caster, destination, spellId, targetingType), options)
             yieldTurnTo(actor)
-        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS)
+        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS + CASTER_LIMIT_MS)
     end
 
     -- Moves `creature` to `position`, or leaves it where it is without one, as Revivify does with a body.
@@ -755,7 +767,7 @@ function RuntimeFixture.Create(context)
             local spellId = grantedSpell(caster, spell, options, true)
             RuntimeFixture.SendCastRequest(RuntimeFixture.BuildTeleportRequest(caster, moved, place, spellId), options)
             yieldTurnTo(actor)
-        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS)
+        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS + CASTER_LIMIT_MS)
     end
 
     -- One request for several targets, for spells whose native definition
@@ -781,7 +793,7 @@ function RuntimeFixture.Create(context)
             local spellId, targetingType = grantedSpell(caster, spell)
             RuntimeFixture.SendCastRequest(RuntimeFixture.BuildCastRequestTargets(caster, destinations, spellId, targetingType), options)
             yieldTurnTo(actor)
-        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS)
+        end, READINESS_TIMEOUT_MS + SPELLBOOK_WAIT_MS + UNLOCKED_MS + CASTER_LIMIT_MS)
     end
 
     -- Let the public Osiris API construct the native positional target. This API

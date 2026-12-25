@@ -156,6 +156,7 @@ test('a refused cast tells its native reason in the log, the assertion and the e
         local fixture = w.Fixture.Create(context)
         context:Assert('before', false, 'm', 'x', 'nothing')
         w.Refuse = 'SpellCastFailReason(InvalidTarget)'
+        Mods.BG3InGameHarness.CasterQuiet = { LastChange = function(who) return { What = 'StatusRemoved SELECT', Ago = who == AVATAR and 40 or 0 } end }
         fixture:CastSpellAtPosition(avatar, CLOUD, { 13, 1.5, 24 }, nil, { Paid = true })
     end)
     w.Run(3000)
@@ -163,6 +164,7 @@ test('a refused cast tells its native reason in the log, the assertion and the e
     local row = w.Rows[1]
     assert(row.Scenario == 'example.avatar-casts' and row.Spell == CLOUD and row.Caster == AVATAR and row.Action == 0)
     assert(row.Targets[1].Flat == 5 and row.Targets[1].Rise == 0.5 and row.Targets[1].Position[1] == 13)
+    assert(row.Changed.What == 'StatusRemoved SELECT' and row.Changed.Ago == 40, 'the last change of the caster is not in the row')
     assert(row.Has.SpellSlot == '1:4 2:3' and row.Has.Rage == nil and row.Book[1] == 'Boost/AlwaysPrepared')
     run:Assert('cast', false, 'm', 'CastedSpell', 'CastSpellFailed')
     run:Assert('fine', true, 'm', 'x', 'y')

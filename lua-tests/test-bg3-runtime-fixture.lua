@@ -902,6 +902,122 @@ do
 end
 print("BG3 spell of a new passive fixture: 6 cases passed")
 
+-- What a mod changes on the caster by itself (CasterQuiet.lua). A choice took its own button away once
+-- CastedSpell was out, and BG3 refused the next cast of that character in the same poll, 86 ms later
+-- and after one more spawn.
+do
+    -- plan: { ms, event, actor, name } rows that Osiris raises, or { ms, "Boost" } for a boost of a script.
+    -- options: Npc, Combat, Busy (ms until which a cast is running), Every (ms: a status that comes back for
+    -- ever), Kind ("Own": a request that the scenario builds, "Teleport" or "Several"), Without (the fixture
+    -- without CasterQuiet).
+    -- Returns when the request left and what the log says.
+    local function ask(plan, options)
+        reset()
+        options = options or {}
+        local now, sentAt, requests, queue, listeners, sessions, printed, extra = 0, nil, 0, {}, {}, {}, {}, 0
+        local id = { Prototype = "Target_Test", OriginatorPrototype = "Target_Test", SourceType = "Boost", Source = TARGET, ProgressionSource = TEMPLATE }
+        local boosts = {}
+        local caster = { SpellBook = { Spells = { { Id = id } } }, BoostsContainer = { Boosts = { { Type = "AC", Boosts = boosts } } } }
+        local events, osiris, stats, print_, timer, loaded = Ext.Events, Ext.Osiris, Ext.Stats, Ext.Utils.Print, Ext.Timer, Mods.BG3InGameHarness.CasterQuiet
+        local combat, player, position, exists, dead = Osi.IsInCombat, Osi.IsPlayer, Osi.GetPosition, Osi.Exists, Osi.IsDead
+        Osi.IsInCombat = function() return options.Combat and 1 or 0 end
+        Osi.IsPlayer = function() return options.Npc and 0 or 1 end
+        Osi.GetPosition, Osi.Exists, Osi.IsDead = function() return 1, 2, 3 end, function() return 1 end, function() return 0 end
+        Ext.Utils.Print = function(text) printed[#printed + 1] = text end
+        Ext.Utils.GenerateGuid = function() return "cast-guid" end
+        Ext.Entity = { Get = function(actor)
+            if actor ~= ACTOR then return { Health = { Hp = 10 } } end
+            caster.SpellCastIsCasting = now < (options.Busy or 0) and {} or nil
+            return caster
+        end }
+        Ext.Types = { Serialize = function(value) local result = {}; for key, child in pairs(value) do result[key] = child end; return result end }
+        Ext.Stats = { Get = function(name)
+            if name == "PLAIN" then return { Boosts = "", Passives = "", StatusType = "BOOST" } end
+            if name == "GIVES_PASSIVE" then return { Boosts = "", Passives = "Darkvision", StatusType = "BOOST" } end
+            if name == "FORM" then return { Boosts = "", StatusType = "POLYMORPHED" } end
+            if name == "SELECT" then return { Boosts = "UnlockSpell(Shout_Test)", StatusType = "BOOST" } end
+            return { SpellType = options.Kind == "Teleport" and "Teleportation" or "Target" }
+        end }
+        Ext.Events = { SessionLoaded = { Subscribe = function(_, fn) sessions[#sessions + 1] = fn end } }
+        Ext.Osiris = { RegisterListener = function(name, _, _, fn) listeners[name] = fn end }
+        Ext.System = { ServerCastRequest = { NetworkStartRequests = setmetatable({}, { __newindex = function() requests = requests + 1; sentAt = now end }) } }
+        local function later(delay, fn) queue[#queue + 1] = { now + delay, fn }; return #queue end
+        Ext.Timer = { MonotonicTime = function() return now end, WaitForRealtime = later, Cancel = function() end }
+        Mods.BG3InGameHarness.CasterQuiet = not options.Without and dofile(LUA_ROOT .. "Server/CasterQuiet.lua") or nil
+        for _, fn in ipairs(sessions) do fn(); fn() end
+        local current = RuntimeFixture.Create(context)
+        local function raise(row)
+            if row[2] == "Boost" then extra = extra + 1; boosts[extra] = {}
+            elseif listeners[row[2]] then listeners[row[2]](row[3] or ACTOR, row[4], TARGET, 0, 0) end
+        end
+        -- The request is asked for at 5000 ms, in the poll that the events of that moment reach.
+        for _, row in ipairs(plan) do later(5000 + row[1], function() raise(row) end) end
+        if options.Every then
+            local function again() raise({ 0, "StatusApplied", ACTOR, "SELECT" }); later(options.Every, again) end
+            later(5000, again)
+        end
+        later(5000, function()
+            if options.Kind == "Own" then current:WhenSettled(ACTOR, "Target_Test", function() RuntimeFixture.SendCastRequest({}) end, { TARGET })
+            elseif options.Kind == "Teleport" then current:CastTeleport(ACTOR, "Target_Test", TARGET)
+            elseif options.Kind == "Several" then current:CastSpellTargets(ACTOR, "Target_Test", { TARGET })
+            else current:CastSpell(ACTOR, "Target_Test", TARGET) end
+        end)
+        for _ = 1, 2000 do
+            local first
+            for index, row in ipairs(queue) do if not row.Done and (first == nil or row[1] < queue[first][1]) then first = index end end
+            if first == nil or queue[first][1] > 20000 or sentAt ~= nil then break end
+            queue[first].Done, now = true, queue[first][1]
+            queue[first][2]()
+        end
+        assert(requests == 1, "One request, " .. requests .. " were sent")
+        cleanup()
+        -- After the cleanup nobody listens, so nothing of this run reaches the next one.
+        if not options.Without then
+            raise({ 0, "StatusApplied", TEMPLATE, "SELECT" })
+            assert(Mods.BG3InGameHarness.CasterQuiet.LastChange(TEMPLATE) == nil, "A change after the cleanup was noted")
+        end
+        Mods.BG3InGameHarness.CasterQuiet = loaded
+        Osi.IsInCombat, Osi.IsPlayer, Osi.GetPosition, Osi.Exists, Osi.IsDead = combat, player, position, exists, dead
+        Ext.Events, Ext.Osiris, Ext.Stats, Ext.Utils.Print, Ext.Timer = events, osiris, stats, print_, timer
+        return sentAt - 5000, table.concat(printed, "\n")
+    end
+    local CHOICE = { { 0, "CastedSpell", ACTOR, "Shout_Choice" }, { 0, "StatusRemoved", ACTOR, "SELECT" } }
+    for _, kind in ipairs({ "Cast", "Own", "Teleport", "Several" }) do
+        local function run(plan, without) return ask(plan, { Kind = kind, Without = without }) end
+        assert(run({}) == 0, "A caster at rest waits for nothing")
+        local after, log = run(CHOICE)
+        assert(after >= 500 and after <= 800, "The cast after a choice left after " .. after .. " ms")
+        assert(log:find("[BG3 In-Game Harness fixture settle] Target_Test of " .. ACTOR .. " waited " .. after .. " ms; last change, " .. after .. " ms ago: StatusRemoved SELECT", 1, true), log)
+        assert(run(CHOICE, true) == 0, "The fixture alone sees the change of the mod")
+        -- The rule that answers CastedSpell acts a tick or two later: nothing has changed yet when the cast is asked for.
+        after = run({ { 0, "CastedSpell", ACTOR, "Shout_Choice" }, { 66, "StatusRemoved", ACTOR, "SELECT" } })
+        assert(after - 66 >= 500 and after <= 900, "A button that left 66 ms later held the cast for " .. after .. " ms")
+        -- A plain cast costs the next one a fifth of a second and no more.
+        after, log = run({ { -3000, "StatusApplied", ACTOR, "SELECT" }, { 0, "CastedSpell", ACTOR, "Shout_Plain" } })
+        assert(after == 200, "The cast after a plain one left after " .. after .. " ms")
+        assert(log:find("last change, 200 ms ago: CastedSpell Shout_Plain", 1, true), "The log names an older change: " .. log)
+        assert(run({ { -700, "StatusRemoved", ACTOR, "SELECT" } }) == 0, "A change already settled waits for nothing")
+        assert(run({ { -300, "StatusApplied", ACTOR, "SELECT" } }) == 300, "The wait counts from the change, not from the request")
+    end
+    for _, status in ipairs({ "GIVES_PASSIVE", "FORM" }) do assert(ask({ { 0, "StatusApplied", ACTOR, status } }) >= 500, status .. " changes what its holder can cast") end
+    assert(ask({ { 0, "StatusApplied", ACTOR, "PLAIN" } }) == 0, "A marker without boosts holds nothing")
+    assert(ask({ { 0, "StatusRemoved", TARGET, "SELECT" } }) == 0, "The boosts of another creature hold nothing")
+    assert(ask(CHOICE, { Npc = true, Combat = true }) == 0, "The free turn of an NPC in combat is too short to wait")
+    assert(ask(CHOICE, { Npc = true }) >= 500 and ask(CHOICE, { Combat = true }) >= 500, "Everybody else waits")
+    -- A boost that a script gives has no status: only what the caster holds tells it.
+    local after, log = ask({ { 0, "CastedSpell", ACTOR, "Shout_Choice" }, { 150, "Boost" } })
+    assert(after >= 650 and after <= 900 and log:find("boosts or spells without a status", 1, true), "A boost without a status held the cast for " .. after .. " ms: " .. log)
+    -- A caster that never rests is asked anyway, and the log names what kept it moving.
+    after, log = ask({}, { Every = 300 })
+    assert(after >= 4000 and after <= 4200 and log:find("leaves although its caster was never at rest in " .. after .. " ms", 1, true) and log:find("StatusApplied SELECT", 1, true), after .. " " .. log)
+    -- The limit counts from the end of the cast that is still running, and the wait has time for both.
+    for _, kind in ipairs({ "Cast", "Teleport", "Several" }) do
+        after = ask({}, { Every = 300, Busy = 10000, Kind = kind })
+        assert(after >= 5000 + 3900 and after <= 5000 + 4300, "A busy caster that never rests was asked after " .. after .. " ms")
+    end
+end
+print("BG3 caster changed by its mod fixture: 40 cases passed")
+
 local itemCleanupCases = 0
 for _, variant in ipairs({ "owned-item", "consumed-item", "character", "ambiguous", "unknown",
     "exists-nil", "exists-error", "item-query-error", "invalid-kind", "false-kind" }) do

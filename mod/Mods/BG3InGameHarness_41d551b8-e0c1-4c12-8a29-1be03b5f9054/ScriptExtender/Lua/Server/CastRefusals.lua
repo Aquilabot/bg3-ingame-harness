@@ -85,6 +85,8 @@ local function note(handle, component)
         Ms = Ext.Timer.MonotonicTime() - run.Since, From = from, Costs = costs,
         Grant = try(function() return label(state.SpellId.SourceType) end),
         Book = try(function() return book(caster, spell) end), Has = try(function() return resources(caster, costs) end),
+        -- What changed the boosts of the caster last, and how many milliseconds ago (CasterQuiet.lua).
+        Changed = who ~= nil and try(function() return Mods.BG3InGameHarness.CasterQuiet.LastChange(who) end) or nil,
         Targets = {} }
     try(function() for _, entry in pairs(state.Targets) do row.Targets[#row.Targets + 1] = target(entry, from) end end)
     -- It began, and at its end the SpellBook of the caster does not list it.
