@@ -535,6 +535,14 @@ Each of these trials ran twice in BG3 with the same result:
 
 Other functor types were not tried. Inside `AfterExecuteFunctor` the hit points of a healed creature still show the value from before the heal; those of a killed one already show 0.
 
+#### A status made by Lua is lost with the game process
+
+Do not create the stats entry of a lasting status with `Ext.Stats.Create`. BG3 saves the name of each active status and looks its entry up again while it opens the save, before the Lua of the session runs. An entry made by Lua lives as long as the process, so the status is still there after a reload in the same process and is lost when the save is opened in a new one. Write the entry in a `.txt` file of the mod and let Lua only change it.
+
+A test that applies the status, reloads and looks does not catch this, because `--scenarios` and every reload of the harness stay in one process. `Ext.Stats.Get(name).ModId` tells the two apart: it is the module for an entry that was loaded and empty for one that Lua made.
+
+This is read in the source, for BG3 4.1.1.7854485 (Steam build 27290467) with Script Extender 33.0.0.0. It was not measured in the game.
+
 ### Character-creation scenarios
 
 `"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class (`classUuid`), race, subrace and race passive (`racePassiveId`). For a race that offers several passives at once, use `racePassiveGroups` instead of `racePassiveId`: one or two entries such as `{ "capacity": 2, "passiveIds": ["MyMod_TraitA", "MyMod_TraitB"] }`, where `capacity` (1 to 9) is the number of picks of that selector and must equal the number of IDs. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. It closes the two tutorial questions that BG3 may open during creation. Any other message box is described in the error of the run and left alone. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
