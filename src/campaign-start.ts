@@ -1,6 +1,6 @@
 /**
- * How long the client may take to answer from the main menu once the mods are loaded. It answered within 24 s in 162
- * measured campaigns.
+ * How long the client may take to answer from the main menu once the mods are loaded. It answered within 24 s in the
+ * 162 campaigns that were measured on one PC.
  */
 export const BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS = 90_000;
 

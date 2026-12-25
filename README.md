@@ -52,6 +52,8 @@ Scenarios are Lua functions that run in the game's server context. They make ass
    ```
 
    The file names must match `packageFile` in your config. Remove the two files when you stop testing; BG3 ignores mods that are not in the load order, but nothing else needs them.
+
+   The runner and the harness mod check each other's messages strictly and must come from the same revision. After you update this repository, pack the harness mod and copy it again before the next run.
 2. Create a disposable save: start a new game with the mods your scenarios depend on, reach a point where the host character is in the world, and let an autosave happen. Do not use this save for anything else. An existing save works too: list its mods first in the fixture's `requiredMods.ordered`, then append the harness mod and your test mods. They do not have to be in the save; the runner loads them on top of it.
 3. Find its folder under `.../compatdata/1086940/pfx/drive_c/users/steamuser/AppData/Local/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public/Savegames/Story/`. The folder name is the save ID. Hash its single `.lsv` file:
 

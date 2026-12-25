@@ -30,7 +30,7 @@ import { launchRunTimeoutMs } from "./runtime-budget.js";
 
 const modLoadTimeoutMs = 120_000;
 const saveArtifactValidationTimeoutMs = 5_000;
-// Unload and main menu took about 15 s together in the stored launches, and a creation screen about 25 s.
+// Unload and main menu took about 15 s together when they were measured, and a creation screen about 25 s.
 const menuReturnTimeoutMs = 180_000;
 
 export function bg3DisplayFromArguments(arguments_: readonly string[], defaultDisplay: Bg3TestDisplayMode = "headless"): Bg3TestDisplayMode {

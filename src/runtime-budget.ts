@@ -1,7 +1,7 @@
 import type { Bg3TestScenario } from "./scenario-catalog.js";
 
 // A run's clock starts before BG3 does, so the first run of a launch also pays for starting the
-// game and loading the save. Fourteen measured launches took 82 to 154 seconds, which left a
+// game and loading the save. Fourteen launches measured on one PC took 82 to 154 seconds, which left a
 // scenario of two minutes with nothing. The runners add this allowance to that run and only to
 // it: a later run of the session only reloads the save, in about 32 seconds.
 export const RUNTIME_LAUNCH_MS = 180_000;

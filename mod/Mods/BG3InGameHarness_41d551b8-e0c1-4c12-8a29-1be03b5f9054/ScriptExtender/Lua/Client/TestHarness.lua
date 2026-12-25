@@ -12,7 +12,7 @@ local MAX_IDENTIFIER_LENGTH = 100
 local ERROR_WRITE_RETRY_MS = 100
 local ERROR_WRITE_MAX_ATTEMPTS = 300
 local UI_STEP_STALL_MS = 120000
--- How long a campaign may take to start, from 133 measured starts and 814 creation screens in the engine logs.
+-- How long a campaign may take to start, from the engine logs of 133 starts on one PC.
 -- BG3 left the creation screen 0.7 to 7.4 s after FinishCreating, and no loading state outside the videos lasted
 -- more than 41.6 s.
 local MESSAGE_BOX_PATIENCE_MS = 10000

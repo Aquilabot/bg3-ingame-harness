@@ -1,8 +1,9 @@
 -- BG3 builds a new creature over several ticks. In the tick of CreateAt or Summon it exists for the
 -- story, but its hit points read -1 of -1 and its Constitution 0; the stats arrive some 75 ms later,
 -- and more after a load. A character deleted between those two moments closes BG3 in the frames that
--- follow, without an error. That happened in seven measured runs; the characters deleted with their
--- stats, about fifty runs, never did it. A rule or a test that ends a creature which may have just appeared goes through here.
+-- follow, without an error. That happened in seven test runs, and in none of about fifty runs that
+-- deleted a character with its stats. A rule or a test that ends a creature which may have just
+-- appeared goes through here.
 local Build = { STEP_MS = 100, SETTLE_MS = 500, LIMIT_MS = 3000, YOUNG_MS = 1000 }
 
 -- Whether BG3 has published the stats of a character. One that is gone has nothing left to build. A
