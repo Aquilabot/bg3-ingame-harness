@@ -666,6 +666,33 @@ Each of these trials ran twice in BG3 with the same result:
 
 Other functor types were not tried. Inside `AfterExecuteFunctor` the hit points of a healed creature still show the value from before the heal; those of a killed one already show 0.
 
+#### A resource that never comes back
+
+Do not give `ReplenishType` `Never` to an action resource that your mod restores. BG3 lowers the maximum of such a resource to what is left each time it is spent, and `RestoreResource` never passes the maximum, neither with a number nor with a percentage. After the first point is spent it gives nothing back. Two runs showed it, and the executable has the rule. The maximum returns when BG3 counts the `ActionResource` boosts of the creature again.
+
+With `Rest` or `ShortRest` the maximum stays, and a restore of the private project passed in the game after that change. Those rests then refill it too. When no rest may do that, write `MaxAmount` from Lua before the restore, which also passed. A test of a refill has to spend the resource first and read 0: with the resource untouched it cannot fail.
+
+#### Long texts in a field of the stats
+
+Script Extender refuses to make a `FixedString` of 2047 characters or more. It logs `Tried to create FixedString of length ... - this will crash!`, goes on, and the field stays empty. A game log showed it for three lists of `ContainerSpells` with 2364 to 2536 characters, and those three spells offered nothing to choose. The exact limit is read in the source of Script Extender. `Boosts`, `ContainerSpells`, `DescriptionParams`, `RootSpellID` and `UseCosts` are such fields; most conditions and functors are not.
+
+For a list that comes from a `.txt` file the game has a limit of its own: it loaded 2048 characters and closed with 2049, in one trial of the private project on an earlier build. So keep both under 2047 and look for that line in the log after your bootstrap writes to the stats.
+
+#### Two modules with the same khn function
+
+BG3 loads the `.khn` helpers of every module, in load order, into one environment, and the last definition of a name wins for all of them. So give your functions a prefix of your own. To extend a function of the game or of another mod, load after it and repeat what it had. This is read in the executable and not measured.
+
+#### Who asked for a summon?
+
+`Ext.System.ServerSummonSpawn` has two lists, and the same thing has another name in each:
+
+| List | What it brings | Who | Spell |
+| --- | --- | --- | --- |
+| `SummonDescs` | a creature | `SummonTopOwner` | `SpellId` |
+| `SummonInInventoryDescs` | an item for an inventory, such as a conjured weapon | `Source` | `Spell` |
+
+Reading a field that the kind does not have raises an error, also behind an `or`. A rule that read `row.SummonTopOwner or row.Source` in both lists stopped at every conjured weapon, in ten logs of the private project.
+
 #### A status made by Lua is lost with the game process
 
 Do not create the stats entry of a lasting status with `Ext.Stats.Create`. BG3 saves the name of each active status and looks its entry up again while it opens the save, before the Lua of the session runs. An entry made by Lua lives as long as the process, so the status is still there after a reload in the same process and is lost when the save is opened in a new one. Write the entry in a `.txt` file of the mod and let Lua only change it.
