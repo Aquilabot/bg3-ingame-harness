@@ -351,7 +351,7 @@ Ext.Osiris.RegisterListener("StatusRemoved", 4, "after", function(object, status
 end)
 ```
 
-In BG3, `StatusRemoved` of the replaced row came 0 to 33 ms after `StatusApplied` of the new one. `Replaced` answered `true` in all 7 renewals and `false` in all 7 real ends that were heard.
+In BG3, `StatusRemoved` of the replaced row came 1 to 33 ms after `StatusApplied` of the new one. `Replaced` answered `true` in all 7 renewals and `false` in all 7 real ends that were heard.
 
 #### Dropping several items
 
@@ -390,7 +390,7 @@ Each of these trials ran twice in BG3 with the same result:
 | `RegainHitPoints(Level+24)` | `half` | 12, from `(Level+24)/2` | not tried |
 | `RegainHitPoints(25)` | `skip` | 0 | 25 |
 | `Kill()` | `skip` | alive, same hit points | killed |
-| `ApplyStatus(...)` | `skip` | not applied | applied |
+| `ApplyStatus(...)` | `skip` | not applied | not tried |
 
 Other functor types were not tried. Inside `AfterExecuteFunctor` the hit points of a healed creature still show the value from before the heal; those of a killed one already show 0.
 

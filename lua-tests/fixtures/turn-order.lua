@@ -1,4 +1,4 @@
--- The TurnOrderComponent of a combat as Script Extender v32 gives it: the round in
+-- The TurnOrderComponent of a combat as Script Extender v33 gives it: the round in
 -- course in CurrentGroups and the next one in NextRoundGroups. The names it had before, Groups and
 -- Groups2, raise.
 return function(current, following)

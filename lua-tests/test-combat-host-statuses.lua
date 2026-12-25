@@ -45,7 +45,7 @@ do
     local current, before = t:Strip(rows(OTHER, LATER, first('1026820723630409793')), BASELINE, 'turn', 'casting')
     assert(ids(current) == ids(rows(OTHER, LATER)) and ids(before) == ids(rows(OTHER, LATER)), 'replacement not stripped from both sides')
     -- The instance disappears when the host reaches its second turn.
-    current, before = t:Strip(rows(OTHER, LATER), BASELINE, 'turn', 'word-casting')
+    current, before = t:Strip(rows(OTHER, LATER), BASELINE, 'turn', 'second-casting')
     assert(ids(current) == ids(before))
     -- The withdrawal report and cleanup keep the state the combat left.
     t:Strip(rows(OTHER, LATER), BASELINE, 'withdrawn', 'withdrawn')
@@ -55,9 +55,9 @@ do
     assert(history[1].Handle == '1026820723630407826' and history[1].Ended.ReplacedBy == '1026820723630409793'
         and history[1].Ended.Phase == 'casting' and history[1].Ended.ValidationPhase == 'turn')
     assert(history[2].Handle == '1026820723630409793' and not history[2].Baseline and history[2].Seen.Phase == 'casting'
-        and history[2].Ended.ReplacedBy == nil and history[2].Ended.Phase == 'word-casting')
+        and history[2].Ended.ReplacedBy == nil and history[2].Ended.Phase == 'second-casting')
     assert(#observed == 2 and observed[1].Phase == 'first-attack-turn-replaced' and observed[2].Phase == 'first-attack-turn-expired')
-    assert(observed[2].Snapshot.Handle == '1026820723630409793' and observed[2].Snapshot.Phase == 'word-casting')
+    assert(observed[2].Snapshot.Handle == '1026820723630409793' and observed[2].Snapshot.Phase == 'second-casting')
     -- The returned history is a copy.
     history[1].Handle = 'changed'; assert(t:History()[1].Handle == '1026820723630407826')
 end

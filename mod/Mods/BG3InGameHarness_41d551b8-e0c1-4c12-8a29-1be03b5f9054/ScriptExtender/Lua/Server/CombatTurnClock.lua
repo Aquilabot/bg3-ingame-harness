@@ -669,7 +669,7 @@ function Clock.Create(context, fixture, validators)
         end)
         if not ok then pcall(Ext.Utils.Print, '[BG3 In-Game Harness combat clock] temporary-hostility actor=' .. s.NPC .. ' rows=' .. #rows .. ' detail-unavailable') end
     end
-    -- Script Extender v32 renamed Groups to CurrentGroups, and a name it lacks raises.
+    -- Script Extender v33 renamed Groups to CurrentGroups, and a name it lacks raises.
     local function places(order)
         local ok, groups = pcall(function() return order.CurrentGroups end)
         if ok and groups ~= nil then return groups end
