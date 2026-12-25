@@ -341,6 +341,7 @@ local function validateArm(arm)
         and validateRequiredAssertionIds(arm.requiredAssertionIds)
         and arm.expiresAtEpochMs > arm.createdAtEpochMs
         and arm.expiresAtEpochMs - arm.createdAtEpochMs == arm.timeoutMs
+        and (arm.fastIntro == nil or arm.fastIntro == true and arm.mode == "character-creation")
         and validateSessionTarget(arm)
 end
 
@@ -1624,6 +1625,24 @@ local function createContext(state)
             error("A created avatar requires an active new campaign and its character")
         end
         self.CreatedAvatar = actor
+    end
+
+    -- Waits until the crash cinematic and the wake-up dialogue have left the avatar of this new
+    -- campaign (Server/CreatedAvatarIntro.lua), and then calls ready(result). Once for each run.
+    function context:WaitForIntro(actor, ready)
+        local identity = Mods.BG3InGameHarness.EntityIdentity
+        actor = identity.Canonical(actor)
+        if activeRun ~= state or state.Completed or state.Finalizing or state.IntroRequested
+            or state.Command.mode ~= "character-creation" or state.Command.saveId ~= NEW_CAMPAIGN_SAVE_ID
+            or not isUuid(actor) or type(ready) ~= "function" or self:GetDeadlineEpochMs() == nil
+            or not identity.Equals(actor, Osi.GetHostCharacter()) or Osi.IsPlayer(actor) ~= 1 then
+            error("The intro wait requires the avatar of an active new campaign, once for each run")
+        end
+        state.IntroRequested = true
+        Mods.BG3InGameHarness.CreatedAvatarIntro.Wait(self, {
+            RunId = state.Command.runId, ScenarioId = state.Command.scenarioId, FastIntro = state.Arm.fastIntro == true,
+            Active = function() return activeRun == state and self:GetDeadlineEpochMs() ~= nil end
+        }, actor, ready)
     end
 
     -- Whether a fixture of this run made the actor. The creature that the player controls, which

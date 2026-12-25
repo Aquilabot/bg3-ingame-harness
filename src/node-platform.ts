@@ -2349,6 +2349,8 @@ function wireTargetMatchesScenario(
       target.requiredAssertionIds,
       scenario.requiredAssertionIds,
     ) &&
+    // Only a new campaign has an intro whose lines the harness may skip.
+    (!("fastIntro" in target) || (target.mode === "character-creation" && target.fastIntro === true)) &&
     // Only a campaign that never saves may be left for the main menu.
     (!("menuReturnProbe" in target) ||
       (target.savePolicy === "discard-campaign" && target.menuReturnProbe === true)) &&

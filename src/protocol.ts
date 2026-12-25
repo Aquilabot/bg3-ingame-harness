@@ -73,6 +73,8 @@ export type Bg3TestArm = Bg3TestWireTargetBase & Bg3TestWireTarget & {
   session?: Bg3TestSessionTarget;
   /** Only on discarded campaigns: after the result, the runner may ask for a return to the main menu. */
   menuReturnProbe?: true;
+  /** Only on character-creation arms: the harness may skip the lines around the exact wake-up answer. */
+  fastIntro?: true;
 };
 
 /** Written by the runner after the result of a menu return probe run. */

@@ -857,10 +857,11 @@ describe("Node BG3 platform", () => {
       };
       const fixturePolicy: Bg3TestCommand = { ...target, savePolicy: "create-test-fixture" };
       await expect(platform.armRun(fixturePolicy)).rejects.toThrow("Refusing to arm");
+      await expect(platform.armRun({ ...target, fastIntro: false } as unknown as Bg3TestArm)).rejects.toThrow("Refusing to arm");
       for (const refused of [{ ...target, menuReturnProbe: false }, { ...fixturePolicy, menuReturnProbe: true }]) {
         await expect(platform.armRun(refused as unknown as Bg3TestArm)).rejects.toThrow("Refusing to arm");
       }
-      await platform.armRun({ ...target, menuReturnProbe: true });
+      await platform.armRun({ ...target, fastIntro: true, menuReturnProbe: true });
       // Without its own live and finished campaign the probe asks for nothing.
       await expect(platform.probeMenuReturn!(target.runId, target.scenarioId, 1_000, () => {})).rejects.toThrow(
         "requires its own finished and discarded live campaign",
@@ -884,7 +885,7 @@ describe("Node BG3 platform", () => {
       ), { recursive: true })).filter((file) => file.includes("run-discard") || file === "arm.json").sort();
       await expect(platform.armRun({ ...fixturePolicy, session })).rejects.toThrow("Refusing to arm");
       expect(await files()).toEqual([]);
-      await platform.armRun({ ...target, session });
+      await platform.armRun({ ...target, session, fastIntro: true });
       await platform.writeCommand(target);
       const nextRunId = "run-discard-next";
       const next = { ...target, runId: nextRunId, session: {

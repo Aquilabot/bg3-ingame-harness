@@ -148,7 +148,7 @@ async function playSession(ids: string[], promptTitles: string[]) {
   };
   try {
     const code = await runBg3TestSessions(
-      ["--scenarios", ids.join(","), "--campaign-sessions", "--relaunch-after-crash"], platform, catalog,
+      ["--scenarios", ids.join(","), "--campaign-sessions", "--relaunch-after-crash", "--fast-intro"], platform, catalog,
     );
     const archive = path.join(root, "archive");
     const evidence: Record<string, string[]> = {};

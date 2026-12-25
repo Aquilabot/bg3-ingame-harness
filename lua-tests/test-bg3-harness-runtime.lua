@@ -554,6 +554,16 @@ for _, outcome in ipairs({ "expired", "timeout", "finalizing", "guard-lost", "ti
     assert(environment.AutoSaveRequests() == 0, "Deferred start requested a save")
 end
 
+-- fastIntro is a new-campaign flag with one legal value; any other arm runs nothing.
+for _, case in ipairs({ { false, true }, { true, false }, { true, "true" }, { true, 1 }, { true, true, Accepted = true } }) do
+    local environment = createEnvironment()
+    local armed = case[1] and creationArm("run-fast-intro-arm") or arm("run-fast-intro-arm")
+    armed.fastIntro = case[2]
+    environment.PutParsedFile(ARM_PATH, "ARM_FAST_INTRO", armed)
+    environment.SessionLoaded()
+    assert(environment.TimerCount() == (case.Accepted and 1 or 0), "The harness misread fastIntro " .. tostring(case[2]))
+end
+
 -- The second campaign of a menu return probe finds the result of the first one and runs nothing.
 for _, case in ipairs({ { Probe = true, Result = true, Timers = 0 }, { Probe = true, Timers = 1 }, { Result = true, Timers = 1 } }) do
     local environment = createEnvironment()
@@ -2729,6 +2739,43 @@ for _, creation in ipairs({ true, false }) do
     assert(context.CreatedAvatar == (creation and avatar or nil), "The avatar lost its canonical id")
     context:Finish()
     assert(not pcall(context.SetCreatedAvatar, context, avatar), "A finished run named an avatar")
+end
+
+-- Only a new campaign waits for the intro of its avatar, once, under both of its save policies, and
+-- only its arm allows the skip of the wake-up lines.
+for _, mode in ipairs({ "never", "create-test-fixture", "discard-campaign", "fast" }) do
+    local environment, context = createEnvironment(), nil
+    local avatar, runId = "00000000-0000-0000-0000-00000000000a", "run-intro-" .. mode
+    local creation, policy = mode ~= "never", mode == "fast" and "discard-campaign" or mode
+    local waits = {}
+    Osi.GetHostCharacter = function() return "Human_Player_" .. avatar end
+    Osi.IsPlayer = function() return 1 end
+    Mods.BG3InGameHarness.CreatedAvatarIntro = { Wait = function(owner, run, actor, ready)
+        assert(owner == context)
+        waits[#waits + 1] = { Run = run, Actor = actor, Ready = ready }
+    end }
+    environment.Harness.RegisterScenario({ Id = creation and "example.background-creation" or "example.runtime-mechanic",
+        Mode = creation and "character-creation" or "runtime", SavePolicy = policy, Run = function(value) context = value end })
+    local armed = creation and creationArm(runId, policy) or arm(runId)
+    if mode == "fast" then armed.fastIntro = true end
+    environment.PutParsedFile(ARM_PATH, "ARM_INTRO", armed)
+    environment.PutParsedFile("BG3InGameHarness/TestHarness/runs/" .. runId .. "/command.json", "COMMAND_INTRO",
+        creation and creationCommand(runId, policy) or command(runId))
+    environment.SessionLoaded(); environment.RunLatestTimer()
+    local ready = function() end
+    assert(not pcall(context.WaitForIntro, context, "nobody", ready) and not pcall(context.WaitForIntro, context, avatar, nil)
+        and not pcall(context.WaitForIntro, context, "00000000-0000-0000-0000-00000000000b", ready) and #waits == 0,
+        "An intro wait took no avatar, no callback or another character: " .. mode)
+    assert(pcall(context.WaitForIntro, context, avatar, ready) == creation and #waits == (creation and 1 or 0),
+        "The intro wait escaped its new campaign: " .. mode)
+    if creation then
+        local wait = waits[1]
+        assert(wait.Actor == avatar and wait.Ready == ready and wait.Run.RunId == runId
+            and wait.Run.ScenarioId == "example.background-creation" and wait.Run.FastIntro == (mode == "fast") and wait.Run.Active())
+        assert(not pcall(context.WaitForIntro, context, avatar, ready) and #waits == 1, "The same run waited twice")
+    end
+    context:Finish()
+    if creation then assert(not waits[1].Run.Active(), "A finished run kept its intro wait active") end
 end
 
 -- Context extensions add operations for one run but cannot replace the core methods.

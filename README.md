@@ -16,7 +16,7 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 
 `example.runtime-smoke` passed inside BG3 on 2026-10-20 on the author's machine (Linux, Steam with Proton, Hyprland, headless display). Treat other setups as unsupported until someone tries them.
 
-`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
+`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe, the [intro wait](#the-intro-of-a-new-campaign) with `--fast-intro` and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
 
 ## Requirements
 
@@ -107,7 +107,7 @@ To run several scenarios without paying a BG3 launch for each one:
 ```bash
 pnpm bg3:test --scenarios example.runtime-smoke,example.runtime-smoke
 pnpm bg3:test --scenarios-file ids.txt [--display headless|visible] [--max-session-runs 20] \
-  [--continue-after-fail] [--relaunch-after-crash] [--reuse-world] [--campaign-sessions]
+  [--continue-after-fail] [--relaunch-after-crash] [--reuse-world] [--campaign-sessions] [--fast-intro]
 ```
 
 `--scenarios-file` reads one ID per line and ignores blank lines and `#` comments. Repeated IDs run again, each as its own run. Unknown IDs or flags (including `--save`) exit with `2` before anything is touched.
@@ -120,6 +120,7 @@ pnpm bg3:test --scenarios-file ids.txt [--display headless|visible] [--max-sessi
 - **Relaunch.** With `--relaunch-after-crash`, a session that ended early starts a new launch for the scenarios that never received a command. The batch stops after 3 relaunches in a row without one scenario that reached a verdict. A run whose command was written keeps its result or error and is not run again, except for the two retries described below. A single launch whose BG3 exited no longer ends the batch either, until 3 in a row do. It never relaunches after an interruption, a finalization failure, a save change, or a load of any other save or an extra load.
 - **Reused worlds.** With `--reuse-world`, a scenario may go on in the world the previous one left instead of reloading the save. See [Reusing the loaded world](#reusing-the-loaded-world).
 - **Campaign sessions.** With `--campaign-sessions`, scenarios that create a new campaign and discard it (`discard-campaign`) and need the same mods share one BG3. After each campaign the client opens the game menu, returns to the main menu, accepts only the prompt that leaves the campaign and starts the next one. It loads and saves nothing. If the return fails, the runner closes that BG3 and, with `--relaunch-after-crash`, plays the rest in a new one. Campaigns that create a test fixture keep their own launch.
+- **Fast intro.** With `--fast-intro`, also valid with `--scenario`, new campaigns skip the spoken lines around the wake-up answer. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
 - **Campaigns that never started.** If BG3 stops on the way to the world (`campaign-start-message-box`, `campaign-start-stalled`, `movie-skip-timeout`, `ui-defer-stalled` or a client that never answers from the main menu), the scenario was not judged. The runner prints `NOT-STARTED` or `RETRY`, and with `--relaunch-after-crash` the scenario goes once more in another launch.
 - **Evidence.** Each run is archived under `.cache/bg3-test-runs/<runId>/` with a `session.json` (session, position, launch run, previous run). Each session writes `.cache/bg3-test-sessions/<sessionId>.json`.
 
@@ -226,6 +227,7 @@ The context passed to `Run` offers:
 - `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
 - `OwnsActor(actor)` and `OwnedCharacters()`: what the fixtures of this run spawned.
 - `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
+- `WaitForIntro(actor, ready)`: in a new campaign, waits until its opening dialogues are over. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
 - `ProbeInterrupt(stepId, fixture, request, trigger, ready)`: see [Reactions](#reactions).
 - `GetDeadlineEpochMs()`, `GetCreationPlan()` and, for character-creation scenarios with `create-test-fixture`, `RequestTestSave()`.
 
@@ -327,6 +329,28 @@ Other functor types were not tried. Inside `AfterExecuteFunctor` the hit points 
 ### Character-creation scenarios
 
 `"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class (`classUuid`), race, subrace and race passive (`racePassiveId`). For a race that offers several passives at once, use `racePassiveGroups` instead of `racePassiveId`: one or two entries such as `{ "capacity": 2, "passiveIds": ["MyMod_TraitA", "MyMod_TraitB"] }`, where `capacity` (1 to 9) is the number of picks of that selector and must equal the number of IDs. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. It closes the two tutorial questions that BG3 may open during creation. Any other message box is described in the error of the run and left alone. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
+
+#### The intro of a new campaign
+
+Without the ship, a new campaign opens with a crash cinematic of about 77 s and a wake-up dialogue that waits for an answer. Until both are over the avatar cannot act. Call this once the created avatar stands in `WLD_Main_A` and before the cinematic can have ended, because a wait that finds neither dialogue takes the intro for finished:
+
+```lua
+context:WaitForIntro(Osi.GetHostCharacter(), function(result)
+    -- result.observed is false if there was no intro left to wait for.
+    context:Assert("intro-over", result.observed and result.answered, "The avatar is awake")
+    context:Finish()
+end)
+```
+
+The client skips the cinematic with the command of the dialogue page and gives the first of the two wake-up answers. With `--fast-intro` it also skips the lines before and after that answer. It accepts only these two dialogues of the game, with your avatar as speaker; any other one ends the run with `created-avatar-intro-failed`. The wait gives up after 120 s. `result` has the times and the number of skips, and each step leaves a checkpoint.
+
+| Intro | BG3 4.1.1.7854485 with Script Extender 33.0.0.0 | BG3 before its update of 2026-12-19 |
+| --- | --- | --- |
+| Cinematic played whole | not tried | 110 to 111 s in 18 campaigns |
+| Cinematic skipped | median 36 s, 35 to 37 s in 18 campaigns | median 36 s, 34 to 36 s in 43 campaigns |
+| `--fast-intro` | median 12 s, 11 to 15 s in 81 campaigns | not tried |
+
+The skipped cinematic ended after 1 to 4 s. The key for skipping a line (`UISkipDialog`) had no effect on it in the one campaign that only injected the key: 96 presses, 78 s. It stays as the fallback for a page whose command cannot run. These times come from the private project, where the wait was part of its creation scenarios.
 
 ## Display modes
 

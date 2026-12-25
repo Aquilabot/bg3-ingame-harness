@@ -2653,6 +2653,29 @@ TestHarness.NewCampaignUI = {
     end
 }
 
+-- The intro of a new campaign, for both of its save policies. The only input is the native skip of
+-- a dialogue line, and only the crash cinematic may use it.
+local INTRO_POLICIES = { ["create-test-fixture"] = true, ["discard-campaign"] = true }
+TestHarness.IntroUI = {
+    Authorize = function(request) return authorizeNewCampaign(request, INTRO_POLICIES) end,
+    SkipDialogLine = function() return injectLogicalInput("UISkipDialog") end,
+    Read = safeGetProperty,
+    TypeName = typeName,
+    Widgets = activeWidgets,
+    Root = TestHarness.NewCampaignUI.Root
+}
+-- The skip of the lines around the wake-up answer also needs an arm with fastIntro. It has no input.
+TestHarness.IntroLineSkipUI = {
+    Authorize = function(request)
+        local currentArm = loadJson(ARM_PATH)
+        return type(currentArm) == "table" and currentArm.fastIntro == true and TestHarness.IntroUI.Authorize(request)
+    end,
+    Read = safeGetProperty,
+    TypeName = typeName,
+    Widgets = activeWidgets,
+    Root = TestHarness.NewCampaignUI.Root
+}
+
 local issuedSpellPointer
 local function finite(value)
     return type(value) == "number" and value > -math.huge and value < math.huge

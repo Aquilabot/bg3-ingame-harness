@@ -195,7 +195,8 @@ do
     local requiredPaths = {}
     local adapter = {}
     local label = {}
-    local loadedHarness, decisionInstalled = { RuntimeUI = adapter }, false
+    local loadedHarness, decisionInstalled = { RuntimeUI = adapter, IntroUI = {}, IntroLineSkipUI = {} }, false
+    local installed = {}
     Mods = { BG3InGameHarness = {} }
     Ext = {
         Require = function(path)
@@ -203,15 +204,20 @@ do
             if path == "Client/TestHarness.lua" then return loadedHarness end
             if path == "HarnessTargetLabel.lua" then return label end
             if path == "Client/InterruptDecisionDriver.lua" then return { Install = function(ui) decisionInstalled = ui == adapter end } end
+            if path:match("^Client/Intro%a+Driver%.lua$") then return { Install = function(ui) installed[path] = ui end } end
             error("Unexpected client bootstrap module: " .. tostring(path))
         end
     }
 
     dofile(BOOTSTRAP_PATH)
     assert(requiredPaths[1] == "Client/TestHarness.lua" and requiredPaths[2] == "HarnessTargetLabel.lua"
-        and #requiredPaths == 3, "Client bootstrap loaded unexpected modules")
+        and #requiredPaths == 6, "Client bootstrap loaded unexpected modules")
     assert(requiredPaths[3] == "Client/InterruptDecisionDriver.lua" and decisionInstalled,
         "Reaction popup driver must use the armed runtime adapter")
+    assert(installed["Client/IntroSkipDriver.lua"] == loadedHarness.IntroUI
+        and installed["Client/IntroWakeUpDriver.lua"] == loadedHarness.IntroUI
+        and installed["Client/IntroLineSkipDriver.lua"] == loadedHarness.IntroLineSkipUI,
+        "The skip of the wake-up lines must use its own adapter, which needs an arm with fastIntro")
     assert(adapter.TargetLabel == label, "Client bootstrap did not share the target label with the runtime adapter")
     assert(Mods.BG3InGameHarness.ClientHarness == loadedHarness, "Client bootstrap did not expose the client harness")
 end
@@ -261,6 +267,22 @@ do
     currentArm.savePolicy = "create-test-fixture"
     assert(not harness.RuntimeUI.Authorize({ runId = currentArm.runId, scenarioId = currentArm.scenarioId, deadline = 9000 }),
         "Creation must not acquire runtime privileges")
+    -- The intro of a new campaign, for both save policies; its line skip needs an arm with fastIntro.
+    local intro, lines = harness.IntroUI, harness.IntroLineSkipUI
+    for _, policy in ipairs({ "create-test-fixture", "discard-campaign" }) do
+        currentArm.savePolicy, command.savePolicy = policy, policy
+        assert(intro.Authorize(request) and not lines.Authorize(request), "Intro without fastIntro: " .. policy)
+        currentArm.fastIntro = true
+        assert(intro.Authorize(request) and lines.Authorize(request), "Intro with fastIntro: " .. policy)
+        finalizing = "marker"
+        assert(not intro.Authorize(request) and not lines.Authorize(request), "A finalizing run authorized its intro")
+        finalizing, currentArm.fastIntro = nil, nil
+    end
+    currentArm.savePolicy, command.savePolicy = "create-test-fixture", "create-test-fixture"
+    for _, adapter in ipairs({ intro, lines }) do
+        assert(adapter.Read == ui.Read and adapter.TypeName == ui.TypeName and adapter.Widgets == ui.Widgets and adapter.Root == ui.Root)
+    end
+    assert(lines.SkipDialogLine == nil, "The skip of the wake-up lines has no input path")
     local savedUI, nativeRoot = Ext.UI, {}
     Ext.UI = nil
     assert(ui.Root() == nil, "A missing UI API produced a root")
@@ -275,8 +297,9 @@ do
     assert(ui.InjectLogicalInput("UISkipDialog") == true and #events == 1 and events[1].EventId == 42
         and events[1].DeviceId == 0, "Logical input did not enqueue exactly one native event")
     assert(inputManager.InputInjects == nil, "Logical input must not inject raw keys")
+    assert(intro.SkipDialogLine() == true and #events == 2 and events[2].EventId == 42)
     Ext.Input = nil
-    assert(ui.InjectLogicalInput("UISkipDialog") == false, "Missing input APIs injected input")
+    assert(intro.SkipDialogLine() == false and ui.InjectLogicalInput("UISkipDialog") == false, "Missing input APIs injected input")
     request.runId = "foreign"
     assert(not ui.Authorize(request, FIXTURE)); request.runId = currentArm.runId
     request.scenarioId = "foreign"
@@ -308,6 +331,7 @@ do
     currentArm.savePolicy, command.savePolicy = "never", "never"
     currentArm.creationPlan, command.creationPlan = nil, nil
     assert(not ui.Authorize(request, BOTH), "Runtime fixture authorized new-campaign UI")
+    assert(not intro.Authorize(request) and not lines.Authorize(request), "Runtime fixture authorized the intro")
     Ext.IO.LoadFile, Ext.Json.Parse = load, parse
 end
 

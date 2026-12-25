@@ -61,6 +61,7 @@ const BOOLEAN_FLAGS = new Set([
   "--continue-after-fail",
   "--relaunch-after-crash",
   "--campaign-sessions",
+  "--fast-intro",
   "--reuse-world",
 ]);
 // A campaign that did not start is no verdict, so its scenario goes once more, in a new launch.
@@ -222,6 +223,7 @@ function parseSessionFlags(arguments_: readonly string[]): {
   continueAfterFail: boolean;
   relaunchAfterCrash: boolean;
   campaignSessions: boolean;
+  fastIntro: boolean;
   reuseWorld: boolean;
 } {
   const values = new Map<string, string>();
@@ -289,6 +291,7 @@ function parseSessionFlags(arguments_: readonly string[]): {
     continueAfterFail: switches.has("--continue-after-fail"),
     relaunchAfterCrash: switches.has("--relaunch-after-crash"),
     campaignSessions: switches.has("--campaign-sessions"),
+    fastIntro: switches.has("--fast-intro"),
     reuseWorld: switches.has("--reuse-world"),
   };
 }
@@ -348,6 +351,7 @@ function unitEntries(unit: Unit): Entry[] {
 async function runSingle(
   entry: Entry,
   explicitDisplay: Bg3TestDisplayMode | undefined,
+  fastIntro: boolean,
   platform: Bg3TestPlatform,
   catalog: Bg3TestScenarioCatalog,
   signal: AbortSignal | undefined,
@@ -361,6 +365,8 @@ async function runSingle(
         "--scenario",
         entry.scenario.id,
         ...(explicitDisplay === undefined ? [] : ["--display", explicitDisplay]),
+        // Pointer scenarios are single launches of a loaded save, without an intro.
+        ...(fastIntro && entry.scenario.launch.kind === "character-creation" ? ["--fast-intro"] : []),
       ],
       platform,
       catalog,
@@ -397,6 +403,7 @@ async function runSession(
   platform: Bg3TestPlatform,
   signal: AbortSignal | undefined,
   continueAfterFail: boolean,
+  fastIntro: boolean,
   maxSessionRuns: number,
   reuseWorlds: boolean,
 ): Promise<SessionOutcome> {
@@ -491,6 +498,7 @@ async function runSession(
         createdAtEpochMs: createdAt.getTime(),
         expiresAtEpochMs,
         timeoutMs,
+        ...(campaign && fastIntro ? { fastIntro: true } : {}),
         session: {
           sessionId,
           position,
@@ -814,6 +822,7 @@ export async function runBg3TestSessions(
   let continueAfterFail = false;
   let relaunchAfterCrash = false;
   let reuseWorld = false;
+  let fastIntro = false;
   let maxSessionRuns = DEFAULT_MAX_SESSION_RUNS;
   try {
     const flags = parseSessionFlags(arguments_);
@@ -821,6 +830,7 @@ export async function runBg3TestSessions(
     continueAfterFail = flags.continueAfterFail;
     relaunchAfterCrash = flags.relaunchAfterCrash;
     reuseWorld = flags.reuseWorld;
+    fastIntro = flags.fastIntro;
     maxSessionRuns = flags.maxSessionRuns;
     let ids: string[];
     if (flags.ids !== undefined) {
@@ -883,7 +893,7 @@ export async function runBg3TestSessions(
   let singleCrashes = 0;
   batch: for (const unit of units) {
     if (unit.kind === "single") {
-      let outcome = await runSingle(unit.entry, explicitDisplay, platform, catalog, signal);
+      let outcome = await runSingle(unit.entry, explicitDisplay, fastIntro, platform, catalog, signal);
       interrupted ||= outcome.interrupted;
       if (outcome.interrupted || outcome.unsafe) break;
       // A single run had its own launch, so neither a failure nor a crash there
@@ -891,7 +901,7 @@ export async function runBg3TestSessions(
       if (outcome.crashed) {
         if (!relaunchAfterCrash) break;
         if (outcome.repeat === true) {
-          outcome = await runSingle(unit.entry, explicitDisplay, platform, catalog, signal);
+          outcome = await runSingle(unit.entry, explicitDisplay, fastIntro, platform, catalog, signal);
           interrupted ||= outcome.interrupted;
           if (outcome.interrupted || outcome.unsafe) break;
         }
@@ -914,7 +924,7 @@ export async function runBg3TestSessions(
     let pending: Entry[] = unit.entries;
     while (true) {
       const outcome = await runSession(
-        pending, unit.start, sessionDisplay, platform, signal, continueAfterFail, maxSessionRuns, reuseWorld,
+        pending, unit.start, sessionDisplay, platform, signal, continueAfterFail, fastIntro, maxSessionRuns, reuseWorld,
       );
       interrupted ||= outcome.interrupted;
       if (outcome.interrupted || outcome.unsafe) break batch;

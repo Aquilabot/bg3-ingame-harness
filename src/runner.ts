@@ -54,16 +54,20 @@ function switchFromArguments(arguments_: readonly string[], name: string): boole
   return flags.length === 1;
 }
 
-/** Optional behaviour of a new campaign. Only a discarded campaign may be left for the main menu. */
+/** Optional behaviour of a new campaign. A loaded save has no intro, and only a discarded campaign may be left. */
 function creationSwitches(
   arguments_: readonly string[],
   scenario: Bg3TestScenario,
-): Pick<Bg3TestArm, "menuReturnProbe"> {
+): Pick<Bg3TestArm, "fastIntro" | "menuReturnProbe"> {
+  const fastIntro = switchFromArguments(arguments_, "--fast-intro");
   const menuReturnProbe = switchFromArguments(arguments_, "--probe-menu-return");
+  if (fastIntro && scenario.launch.kind !== "character-creation") {
+    throw new Error("--fast-intro needs a character-creation scenario");
+  }
   if (menuReturnProbe && scenario.savePolicy !== "discard-campaign") {
     throw new Error("--probe-menu-return needs a character-creation scenario that discards its campaign");
   }
-  return menuReturnProbe ? { menuReturnProbe } : {};
+  return { ...(fastIntro ? { fastIntro } : {}), ...(menuReturnProbe ? { menuReturnProbe } : {}) };
 }
 
 /** Prints each proven stage. A stage that is not reached fails the probe; a dead or unsafe BG3 still throws. */

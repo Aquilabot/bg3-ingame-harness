@@ -550,6 +550,44 @@ describe("bg3:test --scenarios session batches", () => {
     expect(fake.output.some((line) => line.startsWith("SESSION"))).toBe(false);
   });
 
+  it("asks for a fast intro only in the arm of a new campaign", async () => {
+    const both = ["--scenarios", "example.background-discard,core.runtime-smoke,core.runtime-smoke"];
+    const plain = fakePlatform();
+    expect(await run(both, plain)).toBe(0);
+    const fast = fakePlatform();
+    expect(await run([...both, "--fast-intro"], fast)).toBe(0);
+    expect(fast.calls).toEqual(plain.calls);
+    expect(fast.output).toEqual(plain.output);
+    expect(fast.commands).toEqual(plain.commands);
+    expect(fast.sessionArms).toEqual(plain.sessionArms);
+    expect(plain.arms.map((arm) => "fastIntro" in arm)).toEqual([false, false]);
+    // The flag adds one key to the creation arm and changes no other byte.
+    expect(fast.arms.map((arm) => JSON.stringify(arm))).toEqual([
+      JSON.stringify(plain.arms[0]).replace(/}$/, ',"fastIntro":true}'),
+      JSON.stringify(plain.arms[1]),
+    ]);
+  });
+
+  it("takes --fast-intro in a single creation launch and refuses it for a loaded save", async () => {
+    const single = async (...flags: string[]) => {
+      const fake = fakePlatform();
+      return { fake, code: await runBg3Test(["--scenario", ...flags], fake.platform, sessionCatalog) };
+    };
+    const creation = await single("example.background-discard", "--fast-intro");
+    expect(creation.code).toBe(0);
+    expect(creation.fake.arms[0]?.fastIntro).toBe(true);
+    for (const flags of [
+      ["core.runtime-smoke", "--fast-intro"],
+      ["example.background-discard", "--fast-intro", "--fast-intro"],
+      ["example.background-discard", "--fast-intro=yes"],
+    ]) {
+      const refused = await single(...flags);
+      expect(refused.code).toBe(2);
+      expect(refused.fake.calls).toEqual([]);
+      expect(refused.fake.output[0]).toMatch(/^ERROR invalid-arguments: /);
+    }
+  });
+
   it("probes the menu return after the result of a discarded campaign and reports each stage", async () => {
     const probe = async (failure?: Error) => {
       const fake = fakePlatform();
@@ -814,7 +852,7 @@ describe("bg3:test --campaign-sessions", () => {
 
   it("plays three campaigns in one BG3 and returns to the menu before each later one", async () => {
     const fake = fakePlatform();
-    expect(await run(three, fake)).toBe(0);
+    expect(await run([...three, "--fast-intro"], fake)).toBe(0);
     expect(fake.calls).toEqual([
       "cleanup:run-1",
       "arm:run-1",
@@ -848,7 +886,7 @@ describe("bg3:test --campaign-sessions", () => {
     ]);
     for (const [index, arm] of arms.entries()) {
       expect(arm).toMatchObject({
-        mode: "character-creation", savePolicy: "discard-campaign", saveId: "__new_campaign__",
+        mode: "character-creation", savePolicy: "discard-campaign", saveId: "__new_campaign__", fastIntro: true,
         // Each clock starts with its own position and not with the launch.
         timeoutMs: 600_000, expiresAtEpochMs: arm.createdAtEpochMs + 600_000,
       });
