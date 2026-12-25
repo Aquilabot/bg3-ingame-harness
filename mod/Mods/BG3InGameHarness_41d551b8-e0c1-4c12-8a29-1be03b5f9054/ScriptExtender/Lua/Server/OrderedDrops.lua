@@ -4,11 +4,12 @@
 -- api: Exists(item), Owner(item), Drop(item, waited), After(ms, fn), Warn(text), and optionally
 -- Paused(): while a level changes BG3 answers that nothing exists, so the queue of a creature is
 -- given up there and whoever asked asks again. OrderedDrops.Native builds one over Osiris.
-local OrderedDrops = { STEP_MS = 100, AGAIN_MS = 1000, LIMIT_MS = 5000 }
+-- A creature that is about to be gone has no time for that: Rush asks for everything at once.
+local OrderedDrops = { STEP_MS = 100, AGAIN_MS = 1000, LIMIT_MS = 5000, RUSH_MS = 200, TICK_MS = 20 }
 local NOBODY = '00000000-0000-0000-0000-000000000000'
 
 function OrderedDrops.Create(api)
-    local drops, queues = {}, {}
+    local drops, queues, rushes = {}, {}, {}
     local function step(owner)
         local queue = queues[owner]
         if queue == nil then return end
@@ -64,6 +65,37 @@ function OrderedDrops.Create(api)
             done(kept)
         end
         nextItem()
+    end
+    -- Everything that `items()` finds goes with `give(item, waited)` in this tick, for a creature that dies
+    -- or is taken off the board now. BG3 can lose one of several orders of a tick, so what is still there
+    -- is asked for again: in every tick while the body may still lie there (RUSH_MS), then every RUSH_MS.
+    -- One creature has one rush, and a second one only adds its `done(kept)`.
+    function drops:Rush(creature, items, give, done)
+        local row = rushes[creature]
+        if row then row[#row + 1] = done; return end
+        row = { done }
+        rushes[creature] = row
+        local push
+        local function round(waited)
+            if api.Paused and api.Paused() then rushes[creature] = nil; return end
+            local left = items()
+            if #left == 0 or waited >= OrderedDrops.LIMIT_MS then
+                rushes[creature] = nil
+                for _, heard in ipairs(row) do heard(#left) end
+                return
+            end
+            for _, item in ipairs(left) do
+                local ok, err = pcall(give, item, waited)
+                if not ok then api.Warn(tostring(err)) end
+            end
+            local pause = waited < OrderedDrops.RUSH_MS and OrderedDrops.TICK_MS or OrderedDrops.RUSH_MS
+            api.After(pause, function() push(waited + pause) end)
+        end
+        function push(waited)
+            local ok, err = pcall(round, waited)
+            if not ok then rushes[creature] = nil; api.Warn(tostring(err)) end
+        end
+        push(0)
     end
     -- The item reached the ground: whoever picks it up again keeps it, unless a new order comes.
     function drops:Fell(item)

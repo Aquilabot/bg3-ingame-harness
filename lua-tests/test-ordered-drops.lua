@@ -160,4 +160,47 @@ test('an error in the queue of a creature does not leave it closed', function()
     w.Run(1000)
     assert(w.Items.one == 'ground')
 end)
+test('a rush asks for everything in the same tick and again for what stayed', function()
+    local w, kept, orders = world(), nil, {}
+    w.Carry(A, 'one', 'two', 'three')
+    -- BG3 loses the first order of one of them.
+    w.Drops:Rush(A, function() return w.Of(A) end, function(item, waited)
+        orders[#orders + 1] = { Item = item, At = w.Now }
+        if item ~= 'two' or waited > 0 then w.Give(item) end
+    end, function(value) kept = value end)
+    assert(#orders == 3 and orders[3].At == 0, 'the orders wait for each other')
+    w.Run(300)
+    assert(kept == 0 and #w.Of(B) == 3 and #w.Timers == 0)
+end)
+test('a rush asks in every tick at first, then slower, and ends', function()
+    local w, at, heard = world(), {}, {}
+    w.Carry(A, 'one')
+    w.Fixed.one = true
+    local function rush(index)
+        w.Drops:Rush(A, function() return w.Of(A) end, function() at[#at + 1] = w.Now end, function(kept) heard[index] = kept end)
+    end
+    rush(1); rush(2)
+    w.Run(10000)
+    assert(at[2] == OrderedDrops.TICK_MS and at[#at] - at[#at - 1] == OrderedDrops.RUSH_MS)
+    assert(#at == OrderedDrops.RUSH_MS / OrderedDrops.TICK_MS + OrderedDrops.LIMIT_MS / OrderedDrops.RUSH_MS - 1, #at)
+    assert(heard[1] == 1 and heard[2] == 1 and #w.Timers == 0, 'one creature has one rush, and both hear its end')
+end)
+test('a rush survives an order that raises, and an error of its list or a level that leaves gives it up', function()
+    local w, kept, ended = world(), nil, 0
+    w.Carry(A, 'one', 'two')
+    w.Drops:Rush(A, function() return w.Of(A) end, function(item, waited)
+        if item == 'one' and waited == 0 then error('no') end
+        w.Give(item)
+    end, function(value) kept = value end)
+    w.Run(200)
+    assert(kept == 0 and #w.Of(B) == 2 and #w.Warnings == 1)
+    w.Drops:Rush(A, function() error('gone') end, w.Give, function() ended = ended + 1 end)
+    w.Carry(A, 'three'); w.Unloaded = true
+    w.Drops:Rush(A, function() return { 'three' } end, w.Give, function() ended = ended + 1 end)
+    assert(ended == 0 and #w.Warnings == 2 and #w.Timers == 0)
+    w.Unloaded = nil
+    w.Drops:Rush(A, function() return w.Of(A) end, w.Give, function() ended = ended + 1 end)
+    w.Run(200)
+    assert(ended == 1 and w.Items.three == B, 'the rush of the creature stayed closed')
+end)
 print('Ordered drops: ' .. count .. ' tests passed')

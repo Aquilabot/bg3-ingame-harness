@@ -467,6 +467,30 @@ drops:Ask(dagger)
 
 Each item gets its next order after 1 s and is given up after 5 s with a warning. `drops:Empty(items, give, done)` lets go of everything that `items()` returns, and hands what will not fall to `give(item)`. `ordered.Native(paused)` takes a function that says whether a level is changing: BG3 answers then that nothing exists.
 
+For a creature that dies or is unsummoned now there is no time for a queue. `drops:Rush(creature, items, give, done)` orders `give(item, waited)` for everything that `items()` returns in the same tick, asks again in each tick for what is still there, and calls `done(kept)` when nothing is left or after 5 s:
+
+```lua
+drops:Rush(summon, function() return thingsOf(summon) end, function(item, waited)
+    -- An order to take off and one to move in the same tick only takes the item off when that one comes first.
+    local worn = Osi.IsEquipped(item) == 1
+    if worn and waited > 0 then Osi.Unequip(summon, item) end
+    Osi.ToInventory(item, owner, (Osi.GetStackAmount(item)), 0, 0)
+    if worn and waited == 0 then Osi.Unequip(summon, item) end
+end)
+```
+
+What the game does with several orders for one creature in one tick, read 100 ms later (300 ms for the drops), in one trial of each:
+
+| Orders in one tick | Served |
+| --- | --- |
+| `Unequip`, three items | 3 |
+| `ToInventory`, two items in the bag | 2 |
+| `ToInventory`, two worn items | 2 |
+| `RequestDelete`, two items | 2 |
+| `Drop`, three items | 1 |
+
+So give things to somebody with `ToInventory` in a rush and leave `Drop` to the queue. A summon that was killed at once was gone 143 ms after the order, and its worn sword and both things in its bag had already moved at the reading after 100 ms. With only one order for each item the worn sword was lost. Four scenarios of the private project passed with it.
+
 #### Who answered a message box?
 
 BG3 sends a box to the player of the character and does not say afterwards who was asked: the event that closes it names the character that this player controls at that moment. A rule that asks a fallen companion hears the name of the selected hero. `MessageBoxAnswers` opens the boxes, remembers who was asked and gives the answer back to that character:
