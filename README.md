@@ -234,7 +234,7 @@ The context passed to `Run` offers:
 #### Fixture casts
 
 - Every cast request carries its own GUID. Without one BG3 accepts a reaction to the cast but does not apply the damage it reduces. `{ Identified = false }` as last argument of `CastSpell` sends it without one.
-- BG3 answers `CantCast` to a spell that was just unlocked, or to a caster that just got a boost. The fixture delays the request until about 600 ms after the change. For a request you build yourself, use `WhenSettled(actor, spell, send, targets)` and `RuntimeFixture.SendCastRequest(request)`.
+- BG3 answers `CantCast` to a spell that was just unlocked, or to a caster that just got a boost. The fixture delays the request until about 600 ms after the change. For a spell that a passive brings, it can only do so when `PrepareActor` names both: `{ Passives = { "MyMod_Feat" }, InheritedSpells = { MyMod_Feat = { "Shout_MyMod_Pulse" } } }`. For a request you build yourself, use `WhenSettled(actor, spell, send, targets)` and `RuntimeFixture.SendCastRequest(request)`.
 - `{ SourceType = "Boost" }` picks one grant when the caster has the spell more than once. `CastSpellTargets(actor, spell, targets, { Repeated = true })` accepts the same target several times.
 - `CastSpellAtPosition(actor, spell, position, aim, { Paid = true })` sends a ground spell as a client request, so BG3 charges its costs. `CastFlightAtPosition(actor, spell, position)` does the same for a jump or flight.
 - `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.

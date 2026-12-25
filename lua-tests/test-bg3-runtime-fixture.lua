@@ -807,7 +807,9 @@ print("BG3 duplicate grant fixture: " .. grantCases .. " cases passed")
 -- CantCast to one sent in the poll that saw it appear. The double refuses a request
 -- under 500 ms, the time that a scenario had to wait. A spell that was there before is asked for at once.
 do
-    local function unlock(listedAt, busyUntil, boost, own)
+    -- grant: a passive of PrepareActor brings the spell, and the scenario asks for it grant.Later ms
+    -- after the fixture says that it is there.
+    local function unlock(listedAt, busyUntil, boost, own, grant)
         reset()
         local requests, now, sentAt = {}, 0, nil
         local caster = { SpellBook = { Spells = {} } }
@@ -835,16 +837,27 @@ do
             current:Boost(boost.On, "AC(4)", "EX_FIXTURE_TEST", boost.On)
             now = now + (boost.Later or 0)
         end
+        local query = Osi.HasSpell
+        if grant then
+            local ready
+            Osi.HasSpell = function(_, spell) return spell == "Target_Test" and now >= listedAt and passives.GrantSpell and 1 or 0 end
+            current:PrepareActor(ACTOR, { Passives = { "GrantSpell" }, InheritedSpells = { GrantSpell = { "Target_Test" } } }, function() ready = now end)
+            local index = 0
+            while ready == nil do index = index + 1; now = queue[index][1]; queue[index][2]() end
+            for used = 1, index do queue[used] = { math.huge, function() end } end
+            now = ready + (grant.Later or 0)
+        end
         if own then
             current:WhenSettled(ACTOR, "Target_Test", function() RuntimeFixture.SendCastRequest({}) end, { TARGET })
         else current:CastSpell(ACTOR, "Target_Test", TARGET) end
         for index = 1, 60 do
             local row = queue[index]
             if row == nil then break end
-            now = row[1]; row[2]()
+            if row[1] < math.huge then now = row[1]; row[2]() end
         end
         assert(#requests == 1, "One request for a spell listed at " .. listedAt)
         cleanup()
+        Osi.HasSpell = query
         Osi.IsInCombat, Osi.IsPlayer, Osi.AddBoosts, Osi.RemoveBoosts = combat, player, add, remove
         Ext.Timer = timer
         return sentAt
@@ -875,8 +888,19 @@ do
         assert(unlock(0, 0, { On = actor }, true) - 1000 >= 500, "An own request left before the boosts were published")
     end
     assert(unlock(0, 0, { On = ACTOR, Combat = true, Npc = true }, true) == 1000, "An own request cost an NPC its free turn")
+    print("BG3 just boosted caster fixture: 12 cases passed")
+
+    -- A spell that came with a passive of PrepareActor and was asked for a few polls later ended
+    -- in BG3 with CastSpellFailed and no UsingSpell.
+    for _, later in ipairs({ 0, 300 }) do
+        local gap = unlock(300, 0, nil, false, { Later = later }) - 300
+        assert(gap >= 500 and gap <= 1000, "A spell of a new passive was asked for " .. gap .. " ms after it arrived")
+        assert(unlock(300, 0, nil, true, { Later = later }) - 300 >= 500, "An own request left before the spell of a new passive settled")
+    end
+    assert(unlock(300, 0, nil, false, { Later = 900 }) == 1200, "A settled spell of a new passive waits for nothing")
+    assert(unlock(0, 0, { Combat = true, Npc = true }, false, { Later = 0 }) == 0, "The spell of a new passive cost an NPC its free turn")
 end
-print("BG3 just boosted caster fixture: 12 cases passed")
+print("BG3 spell of a new passive fixture: 6 cases passed")
 
 local itemCleanupCases = 0
 for _, variant in ipairs({ "owned-item", "consumed-item", "character", "ambiguous", "unknown",

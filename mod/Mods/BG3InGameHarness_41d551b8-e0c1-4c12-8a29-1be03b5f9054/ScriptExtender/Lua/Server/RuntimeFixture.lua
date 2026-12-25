@@ -550,12 +550,16 @@ function RuntimeFixture.Create(context)
     -- Whatever the caster, a boost that the fixture has just given it, or one of the creatures its
     -- request names, holds that request. An NPC in combat is the exception: BG3 closes its idle turn
     -- before this wait would end.
-    local polls, changedAt = {}, {}
+    -- A spell that a new passive of PrepareActor has brought holds its request too: BG3 lists it, answers
+    -- HasSpell and shows its resource, and still refuses a request sent a few polls later. castReady
+    -- cannot tell, because the spell was there when it first looked.
+    local polls, changedAt, arrivedAt = {}, {}, {}
     local function changed(actor)
         return changedAt[actor] ~= nil and Ext.Timer.MonotonicTime() - changedAt[actor] < CHANGED_MS
     end
     local function settled(actor, spell, targets)
-        local waits = changed(actor)
+        local arrived = arrivedAt[actor .. "|" .. spell]
+        local waits = changed(actor) or arrived ~= nil and Ext.Timer.MonotonicTime() - arrived < UNLOCKED_MS
         for _, target in ipairs(targets or {}) do waits = waits or changed(target) end
         if waits and (Osi.IsInCombat(actor) ~= 1 or Osi.IsPlayer(actor) == 1) then return false end
         if context.CreatedAvatar == nil or EntityIdentity.Canonical(context.CreatedAvatar) ~= actor then return true end
@@ -1078,6 +1082,10 @@ function RuntimeFixture.Create(context)
                 end
                 for _, spell in ipairs(inheritedSpells) do
                     if not has(Osi.HasSpell, actor, spell) then complete = false end
+                end
+                for _, spell in ipairs(newInheritedSpells) do
+                    local key = actor .. "|" .. spell
+                    if arrivedAt[key] == nil and has(Osi.HasSpell, actor, spell) then arrivedAt[key] = Ext.Timer.MonotonicTime() end
                 end
                 polls = polls + 1
                 if not complete then
