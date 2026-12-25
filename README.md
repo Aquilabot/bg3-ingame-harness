@@ -280,6 +280,18 @@ Ask `Ext.Level.GetEntitiesOnTile(point)`. `Ext.Level.GetTileDebugInfo(point)` re
 
 The list has items as well as creatures: a torch on the wall and a ladder stood in it. So a check such as "nobody else stands here" has to leave out what is no character, `Osi.IsCharacter(uuid) == 1`. And an entity in the list does not mean that the tile is taken. What shuts a tile is in its flags, which `LandingTile.Shut` reads.
 
+##### The height of a place
+
+`Osi.FindValidPosition` repeats the height that it was asked for. It does not give the one of the floor, so on a slope every place that you compare looks level. Read the floor with `LandingTile.Height(x, y, z)`, which takes the nearest of the heights that `Ext.Level.GetHeightsAt` lists, before you ask and again for the answer:
+
+```lua
+local Tile = Mods.BG3InGameHarness.LandingTile
+local x, y, z = Osi.FindValidPosition(px, Tile.Height(px, py, pz), pz, 0.3, attacker, 1)
+if x ~= nil then y = Tile.Height(x, y, z) end
+```
+
+In one run of the private project a search for level ground beside a target took the answer as it came. Its attacker, who had no movement to walk with, ended 0.66 m below the target and 1.91 m from it, and BG3 closed the melee cast with `CantFindCastPosition`. In another run a creature stood 0.34 m below the height of the answer. So judge an arrival by its horizontal distance. The search with the read height has only run in offline tests. This library has no search of that kind: `SpawnNear` looks for ground and not for level ground.
+
 ##### Where a jump may land
 
 The rule is read in the executable of BG3 4.1.1.7854485 (Steam build 27290467): every 0.5 m tile that the square of 0.249 m around the landing touches has to be free, and a creature shuts every tile that the square of 0.499 m around it touches. `LandingTile.CLEAR` (1.25 m along x or along z) follows from those numbers.
