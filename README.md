@@ -438,6 +438,22 @@ end)
 
 In BG3, `StatusRemoved` of the replaced row came 1 to 33 ms after `StatusApplied` of the new one. `Replaced` answered `true` in all 7 renewals and `false` in all 7 real ends that were heard.
 
+#### Is a cast over?
+
+A rule that marks a creature while a cast lives cannot wait for `SpellCastState` to go away: in one run it was still on the entity of the cast 1.5 s after `CastedSpell`, and the mark met the rolls of the next cast. `SpellCastFinishedEvent` comes on the same entity when the cast ends, with `None` as its result, and when BG3 refuses it, with the reason.
+
+```lua
+local Span = Mods.BG3InGameHarness.CastSpan
+Span.Install()   -- once, from your bootstrap
+
+local function follow(cast)
+    if cast.SpellCastState == nil or Span.Over(cast, Span.TAIL_MS) then return unmark(cast) end
+    Ext.Timer.WaitFor(100, function() follow(cast) end)
+end
+```
+
+`Over(cast)` is true from the event on. `Over(cast, Span.TAIL_MS)` leaves 1.5 s more for what the cast still has to land. In the private project the rules built on it passed four scenarios in the game, on the versions above. There the file subscribed by itself when it was loaded; `Install` is new here.
+
 #### Dropping several items
 
 BG3 serves one `Osi.Drop` per creature at a time and forgets the others without an event: a creature told to drop both of its swords in one tick kept the second one in two runs out of two. With the queue below, both swords of the same scenario fell.

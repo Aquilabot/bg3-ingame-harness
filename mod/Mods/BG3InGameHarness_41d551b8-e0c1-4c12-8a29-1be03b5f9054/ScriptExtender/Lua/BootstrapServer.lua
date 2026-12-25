@@ -23,6 +23,8 @@ Mods.BG3InGameHarness.CreatedAvatarIntro = Ext.Require("Server/CreatedAvatarIntr
 -- For the rules of a mod as well as for its scenarios.
 Mods.BG3InGameHarness.StatusEnds = Ext.Require("Server/StatusEnds.lua")
 Mods.BG3InGameHarness.OrderedDrops = Ext.Require("Server/OrderedDrops.lua")
+-- Listens to nothing until your mod calls CastSpan.Install().
+Mods.BG3InGameHarness.CastSpan = Ext.Require("Server/CastSpan.lua")
 Mods.BG3InGameHarness.MessageBoxAnswers = Ext.Require("Server/MessageBoxAnswers.lua")
 Mods.BG3InGameHarness.FunctorGate = Ext.Require("Server/FunctorGate.lua")
 -- Read only by a runtime session that asks to reuse its loaded world.
