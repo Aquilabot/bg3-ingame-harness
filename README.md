@@ -16,7 +16,7 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 
 `example.runtime-smoke` passed inside BG3 on 2026-10-20 on the author's machine (Linux, Steam with Proton, Hyprland, headless display). Treat other setups as unsupported until someone tries them.
 
-`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling and the reaction probe come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
+`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
 
 ## Requirements
 
@@ -265,6 +265,23 @@ All actors must belong to the fixture, and the observer must be a player charact
 - `"Use"`: waits for the popup, but Script Extender cannot read the parameter of its reaction button, so a person has to press it before the deadline.
 
 Preferences and open windows are restored during cleanup. `Mods.BG3InGameHarness.InterruptPreferences` offers the same writes for actors your fixture owns (`Automatic`, `Prompted`, `Silence`, `Snapshot`). By default every `Interrupt_` ID counts as yours; set `InterruptPreferences.OwnInterruptPattern = "^Interrupt_MyMod_"` to have the probe refuse other IDs and report their windows as foreign.
+
+### Helpers for the rules of a mod
+
+These modules are not tied to a scenario. Use them from `Mods.BG3InGameHarness` in your tests, or copy the file into your mod: a released mod should not depend on the harness. The numbers below were measured on BG3 4.1.1.7854485 (Steam build 27290467) with Script Extender 33.0.0.0.
+
+#### Was a status replaced?
+
+BG3 has no event for a status that is renewed. It raises `StatusApplied` for the new row and then `StatusRemoved` for the old one, so a rule that ends something at `StatusRemoved` would also end what the new row began. Ask first:
+
+```lua
+Ext.Osiris.RegisterListener("StatusRemoved", 4, "after", function(object, status)
+    if status ~= "MYMOD_AURA" or Mods.BG3InGameHarness.StatusEnds.Replaced(object, status) then return end
+    endTheAura(object)
+end)
+```
+
+In BG3, `StatusRemoved` of the replaced row came 0 to 33 ms after `StatusApplied` of the new one. `Replaced` answered `true` in all 7 renewals and `false` in all 7 real ends that were heard.
 
 ### Character-creation scenarios
 
