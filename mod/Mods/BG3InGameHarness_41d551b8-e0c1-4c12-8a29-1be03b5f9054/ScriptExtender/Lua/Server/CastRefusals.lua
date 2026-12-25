@@ -1,9 +1,15 @@
 -- CastSpellFailed says nothing about its cause. BG3 publishes the reason in SpellCastFinishedEvent on
 -- the entity of the cast. From the first fixture of a scenario until its cleanup, every cast that ends
 -- with a reason is written to the log with what a refusal depends on, and the assertion or the error
--- that fails afterwards carries the last reasons in its own text.
+-- that fails afterwards carries the last reasons in its own text. An assertion that passes is left
+-- alone, so a scenario that expects a refusal ends as before.
 local Refusals = { KEEP = 40, SHOWN = 3 }
+-- The harness cuts the actual value of an assertion and refuses a longer message here, and the reasons
+-- take at most this much of it.
+local LIMIT, TOLD = 4000, 900
 local run, installed = nil, false
+-- One watch for each context, however often it is asked for.
+local watches = setmetatable({}, { __mode = "k" })
 
 local function canonical(value) return Mods.BG3InGameHarness.EntityIdentity.Canonical(value) end
 local function round(value) return math.floor(value * 100 + 0.5) / 100 end
@@ -76,7 +82,11 @@ local function note(handle, component)
         Book = try(function() return book(caster, spell) end), Has = try(function() return resources(caster, costs) end),
         Targets = {} }
     try(function() for _, entry in pairs(state.Targets) do row.Targets[#row.Targets + 1] = target(entry, from) end end)
+    -- The creatures of the level cast too: the log ends at KEEP rows and the last ones are always known.
+    run.Count = run.Count + 1
     run.Rows[#run.Rows + 1] = row
+    if #run.Rows > Refusals.SHOWN then table.remove(run.Rows, 1) end
+    if run.Count > Refusals.KEEP then return end
     Ext.Utils.Print("[BG3 In-Game Harness cast refused] " .. Ext.Json.Stringify(row))
 end
 
@@ -84,41 +94,40 @@ local function listen()
     if installed or Ext.Entity == nil or type(Ext.Entity.OnCreate) ~= "function" then return end
     installed = true
     Ext.Entity.OnCreate("SpellCastFinishedEvent", function(handle, _, component)
-        if run == nil or #run.Rows >= Refusals.KEEP then return end
+        if run == nil then return end
         local ok, failure = pcall(note, handle, component)
         if not ok then Ext.Utils.PrintWarning("[BG3 In-Game Harness cast refused] unreadable: " .. tostring(failure)) end
     end)
 end
 
 -- The last reasons, oldest first, or nil while BG3 refused nothing.
-local function reasons(rows)
-    if #rows == 0 then return nil end
+local function reasons(own)
+    if own.Count == 0 then return nil end
     local parts = {}
-    for index = math.max(1, #rows - Refusals.SHOWN + 1), #rows do
-        local row = rows[index]
-        parts[#parts + 1] = row.Result .. " " .. row.Spell .. " of " .. tostring(row.Caster) .. " action " .. tostring(row.Action)
+    for index, row in ipairs(own.Rows) do
+        parts[index] = row.Result .. " " .. row.Spell .. " of " .. tostring(row.Caster) .. " action " .. tostring(row.Action)
     end
-    return "BG3 ended " .. #rows .. " cast(s) with a reason: " .. table.concat(parts, "; ")
+    return ("BG3 ended " .. own.Count .. " cast(s) with a reason: " .. table.concat(parts, "; ")):sub(1, TOLD)
 end
 
 -- Watches the casts of one scenario until its cleanup.
 function Refusals.Watch(context, scenario)
-    local own = { Scenario = scenario, Rows = {}, Since = Ext.Timer.MonotonicTime() }
-    run = own
+    if watches[context] then return end
+    local own = { Scenario = scenario, Rows = {}, Count = 0, Since = Ext.Timer.MonotonicTime() }
+    watches[context], run = true, own
     listen()
     local assertion, failure = context.Assert, context.Error
     if type(assertion) == "function" then
         context.Assert = function(self, id, passed, message, expected, actual)
-            local told = passed == false and reasons(own.Rows) or nil
-            if told then actual = actual == nil and told or tostring(actual) .. " [" .. told .. "]" end
+            local told = passed == false and reasons(own) or nil
+            if told then actual = actual == nil and told or tostring(actual):sub(1, LIMIT - #told - 3) .. " [" .. told .. "]" end
             return assertion(self, id, passed, message, expected, actual)
         end
     end
     if type(failure) == "function" then
         context.Error = function(self, code, message)
-            local told = type(message) == "string" and reasons(own.Rows) or nil
-            -- The harness refuses a message of more than 4000 characters.
-            if told then message = message:sub(1, 3000) .. " [" .. told:sub(1, 900) .. "]" end
+            local told = type(message) == "string" and reasons(own) or nil
+            if told then message = message:sub(1, LIMIT - #told - 3) .. " [" .. told .. "]" end
             return failure(self, code, message)
         end
     end

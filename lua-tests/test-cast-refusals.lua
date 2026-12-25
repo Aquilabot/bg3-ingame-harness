@@ -81,6 +81,7 @@ local function world()
         Refusals.Watch(w.Context, 'example.avatar-casts')
         continuation(w.Context, AVATAR)
     end
+    w.Refusals = Refusals
     function w.Equip(id, item) w.Weapon[id], w.Changed[id] = item, w.Now end
     return w
 end
@@ -175,5 +176,32 @@ test('a cast that goes through and a cast of another run leave nothing', functio
     w.Fixture.Create({ Defer = function() end, DeferCheck = function() end, Error = function() end }):CastSpell(FOE, PUNCH, AVATAR)
     w.Run(1000)
     assert(#w.Failed == 1 and w.Rows == nil, 'the watch ended with its run')
+end)
+test('an assertion that passes stays as it was, and a long value keeps the reason', function()
+    local w = world()
+    w.Start(function(context) w.Refuse = 'InvalidTarget'; w.Fixture.Create(context):CastSpell(FOE, PUNCH, AVATAR) end)
+    -- A second request for the same scenario adds no second reason.
+    w.Refusals.Watch(w.Context, 'example.avatar-casts')
+    w.Run(1000)
+    w.Context:Assert('refused-as-expected', true, 'm', 'x', 'y')
+    w.Context:Assert('short', false, 'm', 'x', 'y')
+    w.Context:Assert('long', false, 'm', 'x', ('e'):rep(5000))
+    w.Context:Error('long', ('e'):rep(5000))
+    assert(#w.Rows == 1 and w.Asserts['refused-as-expected'].Actual == 'y')
+    assert(select(2, w.Asserts.short.Actual:gsub('BG3 ended', '')) == 1, w.Asserts.short.Actual)
+    assert(#w.Asserts.long.Actual == 4000 and w.Asserts.long.Actual:find('InvalidTarget', 1, true), 'the reason was cut off')
+    assert(#w.Errors[1] == #'long: ' + 4000 and w.Errors[1]:find('InvalidTarget', 1, true), 'the reason of the error was cut off')
+end)
+test('a crowd that casts does not hide the last refusal, and the log stays short', function()
+    local w = world()
+    local fixture
+    w.Start(function(context) fixture = w.Fixture.Create(context) end)
+    w.Refuse = 'CantCast'
+    for _ = 1, 60 do fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(200) end
+    w.Refuse = 'InvalidTarget'
+    fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(200)
+    w.Context:Assert('last', false, 'm')
+    assert(#w.Failed == 61 and #w.Printed == 40, #w.Printed .. ' lines')
+    assert(w.Asserts.last.Actual:find('^BG3 ended 61 cast') and w.Asserts.last.Actual:find('; InvalidTarget ' .. PUNCH .. ' of ' .. FOE .. ' action 0', 1, true), w.Asserts.last.Actual)
 end)
 print('Cast refusals: ' .. count .. ' tests passed')

@@ -241,7 +241,7 @@ The context passed to `Run` offers:
 - `{ SourceType = "Boost" }` picks one grant when the caster has the spell more than once. `CastSpellTargets(actor, spell, targets, { Repeated = true })` accepts the same target several times.
 - `CastSpellAtPosition(actor, spell, position, aim, { Paid = true })` sends a ground spell as a client request, so BG3 charges its costs. `CastFlightAtPosition(actor, spell, position)` does the same for a jump or flight.
 - `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.
-- While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the reason.
+- While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the last three reasons, even behind a long value; one that passes is left alone. The log stops after 40 refusals and the reasons do not. The words of the reason, such as `InvalidTarget` or `CantCast`, are those of BG3 4.1.1.7854485 (Steam build 27290467) through Script Extender 33.0.0.0.
 - Cleanup waits until BG3 finished building every spawned character. Deleting one earlier closes the game.
 
 #### Reactions
