@@ -978,6 +978,33 @@ function RuntimeFixture.Create(context)
         end)
     end
 
+    -- The loan of the host (HostLoans.lua): what it had before this fixture lent it anything.
+    -- LendHost opens it, once, and a scenario calls it before an Osi call of its own that gives the
+    -- host a boost, a passive, a status or hit points. A reading that fails does not stop the
+    -- scenario here: only a combat clock compares the host, and HostLoan tells it.
+    local hostLoan, hostLoanError
+    function scope:LendHost(what, state)
+        requireOpen()
+        if hostLoan == nil and hostLoanError == nil then
+            local ok, result = pcall(function()
+                return Mods.BG3InGameHarness.HostLoans.Open(EntityIdentity.Canonical(Osi.GetHostCharacter()), state)
+            end)
+            if ok then hostLoan = result else hostLoanError = tostring(result) end
+        end
+        if hostLoan ~= nil and what ~= nil then hostLoan:Lent(what) end
+    end
+
+    -- The loan, or nil while the host was lent nothing.
+    function scope:HostLoan()
+        if hostLoanError ~= nil then error("Runtime fixture could not read the host before its loan: " .. hostLoanError) end
+        return hostLoan
+    end
+
+    local function lend(actor, what)
+        local ok, host = pcall(function() return EntityIdentity.Canonical(Osi.GetHostCharacter()) end)
+        if ok and host ~= nil and EntityIdentity.Canonical(actor) == host then scope:LendHost(what) end
+    end
+
     function scope:PrepareActor(actor, requirements, ready)
         requireOpen()
         actor = requireActor(actor)
@@ -1034,6 +1061,9 @@ function RuntimeFixture.Create(context)
                 return true
             end)
 
+            if #evidence.AddedPassives > 0 or #evidence.AddedSpells > 0 then
+                lend(actor, { Passives = #evidence.AddedPassives > 0 })
+            end
             for _, passive in ipairs(evidence.AddedPassives) do
                 remember("remove passive " .. passive, function()
                     Osi.RemovePassive(actor, passive)
@@ -1223,6 +1253,7 @@ function RuntimeFixture.Create(context)
             or not source:match("^[%w_]+$") then
             error("Runtime fixture boosts require a nonempty definition and source identifier")
         end
+        lend(actor, { Boosts = boosts })
         remember("remove boosts from " .. actor, function()
             Osi.RemoveBoosts(actor, boosts, 0, source, owner)
         end)

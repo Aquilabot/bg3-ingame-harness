@@ -2,7 +2,13 @@ Mods.BG3InGameHarness.EntityIdentity = Ext.Require("Server/EntityIdentity.lua")
 Mods.BG3InGameHarness.HarnessTargetLabel = Ext.Require("HarnessTargetLabel.lua")
 Mods.BG3InGameHarness.CreatureBuild = Ext.Require("Server/CreatureBuild.lua")
 Mods.BG3InGameHarness.CastRefusals = Ext.Require("Server/CastRefusals.lua")
+-- For fights of a scenario. HostLoans also serves every fixture, and the clock listens to nothing until
+-- your mod calls CombatTurnClock.Install().
+Mods.BG3InGameHarness.HostPools = Ext.Require("Server/HostPools.lua")
+Mods.BG3InGameHarness.HostLoans = Ext.Require("Server/HostLoans.lua")
+Mods.BG3InGameHarness.CombatHostStatuses = Ext.Require("Server/CombatHostStatuses.lua")
 Mods.BG3InGameHarness.RuntimeFixture = Ext.Require("Server/RuntimeFixture.lua")
+Mods.BG3InGameHarness.CombatTurnClock = Ext.Require("Server/CombatTurnClock.lua")
 Mods.BG3InGameHarness.InterruptPreferences = Ext.Require("Server/InterruptPreferences.lua")
 Mods.BG3InGameHarness.InterruptProbe = Ext.Require("Server/InterruptProbe.lua")
 Mods.BG3InGameHarness.IntroSkipProtocol = Ext.Require("IntroSkipProtocol.lua")

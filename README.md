@@ -16,7 +16,7 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 
 `example.runtime-smoke` passed inside BG3 on 2026-10-20 on the author's machine (Linux, Steam with Proton, Hyprland, headless display). Treat other setups as unsupported until someone tries them.
 
-`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe, the [intro wait](#the-intro-of-a-new-campaign) with `--fast-intro` and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
+`--reuse-world`, `--campaign-sessions`, `--probe-menu-return`, the message box handling, the reaction probe, the [intro wait](#the-intro-of-a-new-campaign) with `--fast-intro`, the [combat turn clock](#fights-one-turn-at-a-time) and the [helpers for the rules of a mod](#helpers-for-the-rules-of-a-mod) come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
 
 ## Requirements
 
@@ -224,7 +224,7 @@ The context passed to `Run` offers:
 - `Assert(id, passed, message, expected, actual)`, `Finish()`, `Error(code, message)`.
 - `Checkpoint(phase, fields)`: small diagnostic records kept even when the game crashes.
 - `Defer(callback)`: compensation run in reverse order during cleanup. `DeferCheck(label, predicate)` waits up to 5 s for asynchronous cleanup. `BeforeCleanup(label, predicate)` holds compensations for up to 20 s until a pending task closes; its predicate may return `true, { Fault = "reason" }` to release them and still fail the run. When the scenario had already failed, that error stays first in the result and the cleanup failure is added behind it. All three also work in campaigns that are discarded.
-- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
+- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `LendHost`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
 - `OwnsActor(actor)` and `OwnedCharacters()`: what the fixtures of this run spawned.
 - `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
 - `WaitForIntro(actor, ready)`: in a new campaign, waits until its opening dialogues are over. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
@@ -267,6 +267,74 @@ All actors must belong to the fixture, and the observer must be a player charact
 - `"Use"`: waits for the popup, but Script Extender cannot read the parameter of its reaction button, so a person has to press it before the deadline.
 
 Preferences and open windows are restored during cleanup. `Mods.BG3InGameHarness.InterruptPreferences` offers the same writes for actors your fixture owns (`Automatic`, `Prompted`, `Silence`, `Snapshot`). By default every `Interrupt_` ID counts as yours; set `InterruptPreferences.OwnInterruptPattern = "^Interrupt_MyMod_"` to have the probe refuse other IDs and report their windows as foreign.
+
+### Fights, one turn at a time
+
+`CombatTurnClock` runs a real fight between the host and one NPC that it spawns, and hands you each turn. It spawns the NPC, makes the two hostile, ends turns only when you ask and takes everything back afterwards. Any combat event, cast or change of the two actors that you did not allow fails the run, so what a status or a passive did in a turn is not mixed with something else. The clock listens to nothing until your mod asks for it, once, in its server bootstrap. Call it after you register your own listeners, so that they have run when the clock hands over a turn:
+
+```lua
+Mods.BG3InGameHarness.CombatTurnClock.Install()
+```
+
+```lua
+Run = function(context)
+    local clock = Mods.BG3InGameHarness.CombatTurnClock.Create(context, context:CreateFixture(), {
+        -- Copies of both actors, before (HostBefore, NPCBefore) and now. Return true to accept them.
+        ValidateActors = function(state, phase)
+            return state.HostBefore == nil or state.Host.Health[1] == state.HostBefore.Health[1]
+        end,
+        -- Casts, hits and statuses during the fight. Nothing is allowed here.
+        ValidateActivity = function(event, turn) return false end
+    })
+    clock:Prepare(function()
+        clock:Enter(function(first, turn)               -- turn.Actor has the first turn
+            clock:Advance(first, function(second)       -- ends it and waits for the next one
+                clock:Withdraw(second, function(ledger) -- leaves the fight
+                    context:Assert("both-had-a-turn", ledger.Starts[ledger.Host] == 1
+                        and ledger.Starts[ledger.NPC] == 1, "Each actor had one turn")
+                    context:Finish()
+                end)
+            end)
+        end)
+    end)
+end
+```
+
+A token such as `first` allows one operation. The host has to be outside combat and in control. The comment above `Clock.Create` in `Server/CombatTurnClock.lua` describes every option; these are the usual ones:
+
+| Option | Allows |
+| --- | --- |
+| `MaxHandoffs` | up to eight ended turns, one by default |
+| `NPCCasts`, `NPCTurnEnd` | casts of the NPC in its turn, and a turn that BG3 ends by itself |
+| `Actors = 3` with `clock:Join(actor, ready)` | one more actor of yours, on the side of the host |
+| `OwnedSummon = true` with `clock:ExpectSummon(token, { Spell, Template, Position })` | one summon that the host casts in its turn |
+| `clock:ExpectGroundCast(token, { Actor, Spell, Position, Tolerance })` | one cast at a point of the ground |
+| `Concentration`, `SceneItemTarget`, `CastTarget` | functions that accept concentration, an item hit by an aura or another target |
+| `SettledTurns = "host"` or `"all"` | turns handed over a little later, once BG3 has counted the previous one |
+| `NPCReady(npc)` | returns `true` once your rules mod has finished the new NPC |
+
+The clock knows nothing about your rules mod. Tell it what that mod does by itself, before the first scenario runs:
+
+```lua
+local Harness = Mods.BG3InGameHarness
+Harness.HostLoans.WoundedStatus = "MYMOD_WOUNDED"              -- follows from the hit points
+Harness.HostLoans.MarkPattern = "^MYMOD_%u+_INIT$"             -- only notes that a passive was created
+Harness.CombatHostStatuses.Renewed = { MYMOD_FEAT_SPELL = true } -- comes back with a new handle
+Harness.RuntimeFixture.GroundTargetSpellPattern = "^Target_MyMod_"
+```
+
+What `PrepareActor` and `Boost` give the host is remembered as a loan, and the clock compares the host only once BG3 has published it. If your scenario lends something with an `Osi` call of its own, call `fixture:LendHost({ Boosts = boosts })` or `fixture:LendHost({ Passives = true })` before it.
+
+Times measured in the private project:
+
+| What | Measured | Build |
+| --- | --- | --- |
+| BG3 ends the turn of the NPC although its cast has just begun | about 470 ms after the start, two runs | 4.1.1.7854485, Script Extender 33.0.0.0 |
+| An idle NPC ends its own turn | before 400 ms in one run | 4.1.1.7854485, Script Extender 33.0.0.0 |
+| The same | after about 700 ms in another | an earlier build, Script Extender v32 |
+| A new summon shows -1 of -1 hit points until its stats arrive | 76 and 99 ms, two runs | an earlier build, Script Extender v32 |
+
+The wait until the NPC has stayed unchanged for 600 ms and the settings above are new in this repository: only the offline tests have run them.
 
 ### Helpers for the rules of a mod
 
