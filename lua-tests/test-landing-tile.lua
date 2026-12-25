@@ -29,6 +29,11 @@ case(function()
     assert(#asked == 4 and asked[1][2] == 0, "the tiles are read at the height of their own floor")
 end)
 case(function()
+    -- The point itself lies on a free tile, and only the square around it reaches the shut one.
+    local tile = world({ { 11.05, 0, 10.25 } })
+    assert(#tile.Shut({ 10.3, 0, 10.25 }) == 1 and #tile.Shut({ 10.2, 0, 10.25 }) == 0, "only the tile of the point was read")
+end)
+case(function()
     local tile = world({})
     assert(#tile.Shut({ 10, 0, 10 }) == 0 and tile.Height(10, 2, 10) == 3 and tile.Height(10, 1, 10) == 0)
     -- Wherever the grid lies, a body at CLEAR along an axis leaves the landing free.

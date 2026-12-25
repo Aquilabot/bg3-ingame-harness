@@ -371,6 +371,17 @@ do
     command.saveId = "other-runtime-save_01"
     assert(not harness.RuntimeUI.Authorize(request), "A command for another save authorized")
     command.saveId = currentArm.saveId
+    -- The window drivers find a page and its context on the canvas when the state machine lists none.
+    local box = {}
+    local page = { DataContext = box, VisualChildrenCount = 0 }
+    local names = { [box] = "ls.DCMessageBox", [page] = "ls.UIWidget" }
+    for object, name in pairs(names) do object.TypeInfo = function() return { Name = name } end; object.Type = name end
+    local canvas = { VisualChildrenCount = 1, VisualChild = function(_, index) return index == 1 and page or nil end, Find = function() return page end }
+    local ui = Ext.UI
+    Ext.UI = { GetRoot = function() return canvas end }
+    assert(harness.RuntimeUI.PageWidgets()[1] == page, "A page of the canvas was not found")
+    assert(harness.RuntimeUI.FindContext("ls.DCMessageBox") == box and harness.RuntimeUI.FindContext("ls.Other") == nil, "The context of a page was not found")
+    Ext.UI = ui
     local queue = {}
     Ext.Input = { GetInputManager = function() return { InputInjects = queue } end }
     assert(harness.RuntimeUI.CancelInput())

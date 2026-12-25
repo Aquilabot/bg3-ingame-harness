@@ -192,6 +192,18 @@ test('an assertion that passes stays as it was, and a long value keeps the reaso
     assert(#w.Asserts.long.Actual == 4000 and w.Asserts.long.Actual:find('InvalidTarget', 1, true), 'the reason was cut off')
     assert(#w.Errors[1] == #'long: ' + 4000 and w.Errors[1]:find('InvalidTarget', 1, true), 'the reason of the error was cut off')
 end)
+test('a scenario that is watched again after a refusal keeps one list', function()
+    local w = world()
+    local fixture
+    w.Start(function(context) fixture = w.Fixture.Create(context) end)
+    w.Refuse = 'CantCast'
+    fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(1000)
+    w.Refusals.Watch(w.Context, 'example.avatar-casts')
+    fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(1000)
+    w.Context:Assert('twice', false, 'm')
+    local text, told = w.Asserts.twice.Actual:gsub('BG3 ended', '')
+    assert(told == 1 and w.Asserts.twice.Actual:find('^BG3 ended 2 cast'), text)
+end)
 test('a crowd that casts does not hide the last refusal, and the log stays short', function()
     local w = world()
     local fixture

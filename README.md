@@ -249,7 +249,7 @@ The context passed to `Run` offers:
 
 The rule is read in the executable of BG3 4.1.1.7854485 (Steam build 27290467): every 0.5 m tile that the square of 0.249 m around the landing touches has to be free, and a creature shuts every tile that the square of 0.499 m around it touches. `LandingTile.CLEAR` (1.25 m along x or along z) follows from those numbers.
 
-In the game, with Script Extender 33.0.0.0, four runs that aimed about 1.1 m from a creature on a diagonal were refused with `InvalidTarget`. Two of them also aimed 0.24 m above the floor, so only the other two speak for the tile alone. One run that aimed about 1.39 m away, where `Shut` gave an empty list, was accepted. A teleport with `CanStand` does not follow this rule: BG3 accepted one onto a tile that `Shut` would refuse, in the one run that tried it.
+In the game, with Script Extender 33.0.0.0, two runs that aimed about 1.1 m from a creature on a diagonal were refused with `InvalidTarget`. Two earlier runs that aimed there 0.24 m above the floor did not jump either, but their reason was not recorded. One run that aimed about 1.39 m away, where `Shut` gave an empty list, was accepted. A teleport with `CanStand` does not follow this rule: BG3 accepted one onto a tile that `Shut` would refuse, in the one run that tried it.
 
 #### Reactions
 
@@ -296,7 +296,7 @@ end)
 
 | Measured in the private project | Result | Versions |
 | --- | --- | --- |
-| Boxes answered by running the command of the button | 12 of 12 closed, about 600 ms after the question | BG3 4.1.1.7854485 (Steam build 27290467), Script Extender 33.0.0.0 |
+| Boxes answered by running the command of the button | 13 of 13 closed, about 600 ms after the question | BG3 4.1.1.7854485 (Steam build 27290467), Script Extender 33.0.0.0 |
 | The same buttons by the logical inputs `UIAccept` and `UICancel` | 0 of 2: the box stayed open until the command closed it | the same |
 
 The arguments of the events that a box raises, heard once each with the host standing and controlled:
@@ -321,8 +321,9 @@ context:DriveClientWindow("roll", "persuade", {
     dialogue = true,
     answers = { "h<handle of the answer with the roll>", "h<handle of an answer that leads to it>" }
 }, function(report, failure)
-    context:Assert("persuaded", failure == nil and report.result.Success == true, "The roll succeeded",
-        "success", failure or tostring(report.result and report.result.FinalResult))
+    local result = report and report.result
+    context:Assert("persuaded", failure == nil and result ~= nil and result.Success == true, "The roll succeeded",
+        "success", failure or tostring(result and result.FinalResult))
     context:Finish()
 end)
 ```
@@ -343,8 +344,8 @@ All of them needed only the commands of the window. The driver there also had a 
 
 ```lua
 context:DriveClientWindow("examine", "goblin", { targetUuid = goblin }, function(report, failure)
-    local model = report and report.model
-    context:Assert("fire-shown", failure == nil and model.resistances[1].DamageType == "Fire", "Examine shows the resistance", "Fire", failure)
+    local row = failure == nil and report.model.resistances[1] or nil
+    context:Assert("fire-shown", row ~= nil and row.DamageType == "Fire", "Examine shows the resistance", "Fire", failure or tostring(row and row.DamageType))
     context:Finish()
 end)
 ```
@@ -479,7 +480,7 @@ drops:Rush(summon, function() return thingsOf(summon) end, function(item, waited
 end)
 ```
 
-What the game does with several orders for one creature in one tick, read 100 ms later (300 ms for the drops), in one trial of each:
+What the game does with several orders for one creature in one tick, read 100 ms later (300 ms for the drops), in two trials of each and one for the worn items:
 
 | Orders in one tick | Served |
 | --- | --- |
