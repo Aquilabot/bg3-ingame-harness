@@ -984,7 +984,7 @@ for _, behavior in ipairs({ "settles", "timeout", "throws", "invalid" }) do
     end
 end
 
-for _, behavior in ipairs({ "settles", "timeout", "throws" }) do
+for _, behavior in ipairs({ "settles", "timeout", "names", "throws" }) do
     local runId = "run-cleanup-check-" .. behavior
     local runRoot = "BG3InGameHarness/TestHarness/runs/" .. runId
     local environment = createEnvironment()
@@ -996,6 +996,7 @@ for _, behavior in ipairs({ "settles", "timeout", "throws" }) do
             context:DeferCheck("passive removal", function()
                 assert(removed, "Cleanup was checked before requesting removal")
                 if behavior == "throws" then error("query failed") end
+                if behavior == "names" and not settled then return false, "still active: " .. ("x"):rep(9000) end
                 return settled
             end)
             context:Finish()
@@ -1022,6 +1023,12 @@ for _, behavior in ipairs({ "settles", "timeout", "throws" }) do
     else
         assert(result.status == "error" and result.error.code == "scenario-cleanup-error")
         assert(result.error.message:find("passive removal", 1, true), "Cleanup failure lost its label")
+        assert((result.error.message:find("passive removal (still active: ", 1, true) ~= nil) == (behavior == "names"),
+            "Cleanup failure does not say what it waited for: " .. result.error.message)
+        if behavior == "names" then
+            local detail = result.error.message:match("passive removal %((.*)%)$")
+            assert(detail ~= nil and #detail == 400, "A long detail was not cut by itself: " .. #result.error.message)
+        end
     end
 end
 

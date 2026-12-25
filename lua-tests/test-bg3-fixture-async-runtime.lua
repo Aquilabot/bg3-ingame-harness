@@ -96,6 +96,14 @@ assert(table.concat(adds, ",") == "Direct", "An inherited spell was also granted
 assert(evidence.ExistingPassives[1] == "Existing" and evidence.ExistingSpells[1] == "ExistingSpell")
 close()
 assert(not isClean(), "Cleanup passed before the engine removed granted features")
+local function pending() return select(2, checks[1].Run()) end
+assert(pending() == "GrantSpell", "Cleanup does not name the passive that is still there")
+advance(330)
+assert(not passives.GrantSpell and pending() == "Direct", "Cleanup does not name the spell that is still there")
+advance(360)
+spells.Inherited = true
+assert(not spells.Direct and pending() == "Inherited", "Cleanup does not name the inherited spell that is still there")
+spells.Inherited = nil
 advance(500)
 assert(isClean(), "Deferred removal did not settle")
 assert(passives.Existing and spells.ExistingSpell, "Cleanup removed preexisting features")

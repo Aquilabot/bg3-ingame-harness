@@ -1093,13 +1093,13 @@ function RuntimeFixture.Create(context)
             context:DeferCheck("actor requirements removed from " .. actor, function()
                 if createdActors[actor] and Osi.Exists(actor) == 0 then return true end
                 for _, passive in ipairs(removedPassives) do
-                    if has(Osi.HasPassive, actor, passive) then return false end
+                    if has(Osi.HasPassive, actor, passive) then return false, passive end
                 end
                 for _, spell in ipairs(removedSpells) do
-                    if has(Osi.HasSpell, actor, spell) then return false end
+                    if has(Osi.HasSpell, actor, spell) then return false, spell end
                 end
                 for _, spell in ipairs(newInheritedSpells) do
-                    if has(Osi.HasSpell, actor, spell) then return false end
+                    if has(Osi.HasSpell, actor, spell) then return false, spell end
                 end
                 return true
             end)

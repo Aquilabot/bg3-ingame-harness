@@ -874,11 +874,11 @@ local function persistStateResult(state)
         if state.Completed then return end
         local pending, failures = {}, {}
         for _, check in ipairs(state.CleanupChecks or {}) do
-            local ok, clean = pcall(check.Run)
+            local ok, clean, detail = pcall(check.Run)
             if not ok or type(clean) ~= "boolean" then
                 table.insert(failures, check.Label .. ": " .. tostring(clean))
             elseif not clean then
-                table.insert(pending, check.Label)
+                table.insert(pending, check.Label .. (detail ~= nil and " (" .. truncateString(tostring(detail), 400) .. ")" or ""))
             end
         end
         if #failures > 0 then
@@ -1556,6 +1556,7 @@ local function createContext(state)
         table.insert(state.CleanupCallbacks, callback)
     end
 
+    -- callback answers true once clean, or false and, when it knows, what it still waits for.
     function context:DeferCheck(label, callback)
         if state.Completed or state.Finalizing or not neverSaves(state) then
             error("Cleanup checks require an active runtime scenario without saving or a discarded new campaign")
