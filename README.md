@@ -276,6 +276,8 @@ All actors must belong to the fixture, and the observer must be a player charact
 
 Preferences and open windows are restored during cleanup. `Mods.BG3InGameHarness.InterruptPreferences` offers the same writes for actors your fixture owns (`Automatic`, `Prompted`, `Silence`, `Snapshot`). By default every `Interrupt_` ID counts as yours; set `InterruptPreferences.OwnInterruptPattern = "^Interrupt_MyMod_"` to have the probe refuse other IDs and report their windows as foreign.
 
+BG3 stores the default of a reaction some time after it registers it, over what a script wrote meanwhile. Three runs of the private project (BG3 4.1.1.7854485, Steam build 27290467, Script Extender 33.0.0.0) wrote even over a default that was already stored, less than a second after the observer became a player, and the popup opened all the same. So the helpers guard each written value for 10 s: whenever the default comes back they write the choice again, and the log tells how long after the choice that was. To change your mind within those 10 s, call the helper again; a default that you write into the component yourself is taken for the one of BG3.
+
 ### Native windows
 
 `context:DriveClientWindow(kind, stepId, options, ready)` has the client of the host work one window of the game, in a runtime scenario that never saves. One step runs at a time and each `stepId` is used once per run. `ready(report, failure)` hears what the client read, and `failure` says why it did not get what was asked for. The scenario goes on in both cases and decides what that means. `timeoutMs` in the options is 60000 by default. The client also writes the whole report to the folder of the run.

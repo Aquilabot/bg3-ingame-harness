@@ -119,8 +119,11 @@ end
 -- BG3 stores the default of an interrupt some time after it registers the interrupt, over
 -- what a script wrote meanwhile. An observer whose reactions were all turned off in the poll that
 -- registered them was still asked at the next hit; written again two seconds later, they obeyed.
--- So a value written over an absent entry is guarded until that default arrives. The default is
--- the one of the Stats: usually PROMPT, but ASK in an interrupt that ships switched off.
+-- Waiting until the entry exists is not enough either: three runs wrote over defaults that were
+-- already stored, less than a second after the observer became a player, and the popup was open at
+-- the hit. So every written value is guarded for GUARD_MS, whether its entry was there or not, and
+-- as often as the default comes back. The default is the one of the Stats: usually PROMPT, but ASK
+-- in an interrupt that ships switched off.
 local GUARD_POLL_MS, GUARD_MS = 100, 10000
 local guarded, polling = {}, false
 
@@ -134,15 +137,15 @@ local function guard()
             if component == nil or now >= row.Until then rows[interrupt] = nil
             elseif stored ~= nil and stored ~= row.Value and stored == (defaultMask(interrupt) or Preferences.PROMPT) then
                 component.Preferences[interrupt] = row.Value
-                rows[interrupt] = nil
-                late[#late + 1] = interrupt .. "=" .. row.Value
+                late[#late + 1] = ("%s=%.0f, %s the choice, %.0f ms after it"):format(interrupt, row.Value,
+                    row.Stored and "stored again over" or "stored first over", now - row.At)
             -- A scenario may have moved the entry itself since the last poll.
             elseif stored ~= nil then row.Value = stored end
         end
         if #late > 0 then
             replicate(entity)
             table.sort(late)
-            Ext.Utils.Print("[BG3 In-Game Harness interrupt preferences] late default of " .. id .. " replaced in " .. #late .. ": " .. late[1])
+            Ext.Utils.Print("[BG3 In-Game Harness interrupt preferences] default of BG3 replaced on " .. id .. " in " .. #late .. ": " .. late[1])
         end
         if next(rows) == nil then guarded[id] = nil else open = true end
     end
@@ -197,12 +200,11 @@ function Preferences.Write(context, actor, values, owns, scope)
         for interrupt in pairs(values) do current.InterruptPreferences.Preferences[interrupt] = before[interrupt] end
         replicate(current)
     end)
-    local rows = guarded[id] or {}
+    local rows, now = guarded[id] or {}, Ext.Timer.MonotonicTime()
     for interrupt, wanted in pairs(values) do
         component.Preferences[interrupt] = wanted
         if mask(component.Preferences[interrupt]) ~= wanted then error("Native interrupt preference did not update") end
-        if before[interrupt] == nil then rows[interrupt] = { Until = Ext.Timer.MonotonicTime() + GUARD_MS } end
-        if rows[interrupt] then rows[interrupt].Value = wanted end
+        rows[interrupt] = { Value = wanted, At = now, Until = now + GUARD_MS, Stored = before[interrupt] ~= nil }
     end
     if next(rows) ~= nil then
         guarded[id] = rows
