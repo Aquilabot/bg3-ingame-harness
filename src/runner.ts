@@ -12,6 +12,11 @@ import {
   type Bg3TestCommand,
   type Bg3TestResult,
 } from "./protocol.js";
+import {
+  BG3_CAMPAIGN_CLIENT_NOT_READY,
+  BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS,
+  bg3CampaignNeverStarted,
+} from "./campaign-start.js";
 import { describeBg3TestError } from "./errors.js";
 import { isBg3SessionBatchRequest, runBg3TestSessions } from "./session-runner.js";
 import {
@@ -21,9 +26,12 @@ import {
   type Bg3TestScenario,
   type Bg3TestScenarioCatalog,
 } from "./scenario-catalog.js";
+import { launchRunTimeoutMs } from "./runtime-budget.js";
 
 const modLoadTimeoutMs = 120_000;
 const saveArtifactValidationTimeoutMs = 5_000;
+// Unload and main menu took about 15 s together in the stored launches, and a creation screen about 25 s.
+const menuReturnTimeoutMs = 180_000;
 
 export function bg3DisplayFromArguments(arguments_: readonly string[], defaultDisplay: Bg3TestDisplayMode = "headless"): Bg3TestDisplayMode {
   const flags = arguments_.filter((argument) => argument === "--display" || argument.startsWith("--display="));
@@ -36,6 +44,50 @@ export function bg3DisplayFromArguments(arguments_: readonly string[], defaultDi
     throw new Error(`Invalid BG3 display mode: ${value ?? "<missing>"}`);
   }
   return value;
+}
+
+function switchFromArguments(arguments_: readonly string[], name: string): boolean {
+  const flags = arguments_.filter((argument) => argument === name || argument.startsWith(`${name}=`));
+  if (flags.length > 1 || (flags.length === 1 && flags[0] !== name)) {
+    throw new Error(`Use ${name} at most once and without a value`);
+  }
+  return flags.length === 1;
+}
+
+/** Optional behaviour of a new campaign. Only a discarded campaign may be left for the main menu. */
+function creationSwitches(
+  arguments_: readonly string[],
+  scenario: Bg3TestScenario,
+): Pick<Bg3TestArm, "menuReturnProbe"> {
+  const menuReturnProbe = switchFromArguments(arguments_, "--probe-menu-return");
+  if (menuReturnProbe && scenario.savePolicy !== "discard-campaign") {
+    throw new Error("--probe-menu-return needs a character-creation scenario that discards its campaign");
+  }
+  return menuReturnProbe ? { menuReturnProbe } : {};
+}
+
+/** Prints each proven stage. A stage that is not reached fails the probe; a dead or unsafe BG3 still throws. */
+async function runMenuReturnProbe(
+  platform: Bg3TestPlatform,
+  arm: Bg3TestArm,
+): Promise<boolean> {
+  if (platform.probeMenuReturn === undefined) throw new Error("BG3 platform cannot probe the menu return");
+  const requestedAt = platform.now().getTime();
+  try {
+    await platform.probeMenuReturn(
+      arm.runId,
+      arm.scenarioId,
+      Math.min(menuReturnTimeoutMs, arm.expiresAtEpochMs - requestedAt),
+      ({ stage, details }) => platform.writeOutput(
+        `PASS menu-return-${stage}: ${platform.now().getTime() - requestedAt} ms ${JSON.stringify(details)}`,
+      ),
+    );
+    return true;
+  } catch (error) {
+    if (!(error instanceof Bg3TestTimeoutError) && !(error instanceof Bg3TestProtocolError)) throw error;
+    platform.writeOutput(`FAIL menu-return: ${error.message}`);
+    return false;
+  }
 }
 
 export function interruptionMessage(signal: AbortSignal): string {
@@ -162,20 +214,31 @@ export function wireTarget(scenario: Bg3TestScenario) {
   };
 }
 
+/** The run's own finalization failed, so BG3, the saves or the shared state may not be restored. */
+export class Bg3FinalizationError extends AggregateError {
+  override readonly name = "Bg3FinalizationError";
+}
+
 function throwFinalizationErrors(
   primaryError: unknown,
   finalizationErrors: readonly unknown[],
 ): void {
   if (primaryError !== undefined && finalizationErrors.length > 0) {
-    throw new AggregateError(
+    throw new Bg3FinalizationError(
       [primaryError, ...finalizationErrors],
       "BG3 test failed and run finalization also failed",
     );
   }
   if (primaryError !== undefined) throw primaryError;
-  if (finalizationErrors.length === 1) throw finalizationErrors[0];
+  if (finalizationErrors.length === 1) {
+    const [error] = finalizationErrors;
+    throw new Bg3FinalizationError(
+      finalizationErrors,
+      `BG3 run finalization failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   if (finalizationErrors.length > 1) {
-    throw new AggregateError(
+    throw new Bg3FinalizationError(
       finalizationErrors,
       "Multiple BG3 run finalization operations failed",
     );
@@ -213,6 +276,8 @@ export async function runBg3Test(
   platform: Bg3TestPlatform,
   catalog: Bg3TestScenarioCatalog,
   signal?: AbortSignal,
+  /** Told the error code when the campaign never started, so the exit code 1 is no verdict of the scenario. */
+  onNeverStarted?: (errorCode: string) => void,
 ): Promise<number> {
   // Recovery only: no scenario, no arm, no launch.
   if (arguments_.includes("--recover")) {
@@ -240,6 +305,13 @@ export async function runBg3Test(
     platform.writeOutput(`ERROR invalid-display: ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
+  let switches: ReturnType<typeof creationSwitches>;
+  try {
+    switches = creationSwitches(arguments_, scenario);
+  } catch (error) {
+    platform.writeOutput(`ERROR invalid-arguments: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
   const catalogSaveId = scenarioSaveId(scenario);
   const requestedSaveId = saveIndex >= 0
     ? arguments_[saveIndex + 1]
@@ -260,7 +332,8 @@ export async function runBg3Test(
 
   const runId = platform.runId();
   const launchRequestedAt = platform.now();
-  const armExpiresAtEpochMs = launchRequestedAt.getTime() + scenario.timeoutMs;
+  const timeoutMs = launchRunTimeoutMs(scenario);
+  const armExpiresAtEpochMs = launchRequestedAt.getTime() + timeoutMs;
   const arm: Bg3TestArm = {
     schemaVersion: BG3_TEST_PROTOCOL_VERSION,
     runId,
@@ -270,7 +343,8 @@ export async function runBg3Test(
     expiresAt: new Date(armExpiresAtEpochMs).toISOString(),
     createdAtEpochMs: launchRequestedAt.getTime(),
     expiresAtEpochMs: armExpiresAtEpochMs,
-    timeoutMs: scenario.timeoutMs,
+    timeoutMs,
+    ...switches,
   };
 
   let launchedGame: Awaited<ReturnType<Bg3TestPlatform["launchGame"]>> | undefined;
@@ -291,7 +365,7 @@ export async function runBg3Test(
       const commandTimeoutMs = armExpiresAtEpochMs - commandCreatedAt.getTime();
       if (commandTimeoutMs <= 0) {
         throw new Bg3TestTimeoutError(
-          `Timed out after ${scenario.timeoutMs} ms before sending the scenario command`,
+          `Timed out after ${timeoutMs} ms before sending the scenario command`,
         );
       }
       const command: Bg3TestCommand = {
@@ -326,7 +400,7 @@ export async function runBg3Test(
     const modLoadRemainingMs = armExpiresAtEpochMs - platform.now().getTime();
     if (modLoadRemainingMs <= 0) {
       throw new Bg3TestTimeoutError(
-        `Timed out after ${scenario.timeoutMs} ms before verifying required BG3 mods`,
+        `Timed out after ${timeoutMs} ms before verifying required BG3 mods`,
       );
     }
     try {
@@ -351,7 +425,7 @@ export async function runBg3Test(
       const readyTimeoutMs = armExpiresAtEpochMs - platform.now().getTime();
       if (readyTimeoutMs <= 0) {
         throw new Bg3TestTimeoutError(
-          `Timed out after ${scenario.timeoutMs} ms before the character-creation client became ready`,
+          `Timed out after ${timeoutMs} ms before the character-creation client became ready`,
         );
       }
       if (platform.waitForClientReady === undefined) {
@@ -359,11 +433,20 @@ export async function runBg3Test(
           "BG3 platform cannot observe character-creation client readiness",
         );
       }
-      await platform.waitForClientReady(runId, scenario.id, readyTimeoutMs);
+      try {
+        await platform.waitForClientReady(
+          runId,
+          scenario.id,
+          Math.min(BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS, readyTimeoutMs),
+        );
+      } catch (error) {
+        if (error instanceof Bg3TestTimeoutError) onNeverStarted?.(BG3_CAMPAIGN_CLIENT_NOT_READY);
+        throw error;
+      }
       resultTimeoutMs = armExpiresAtEpochMs - platform.now().getTime();
       if (resultTimeoutMs <= 0) {
         throw new Bg3TestTimeoutError(
-          `Timed out after ${scenario.timeoutMs} ms before reading the scenario result`,
+          `Timed out after ${timeoutMs} ms before reading the scenario result`,
         );
       }
     } else {
@@ -371,7 +454,7 @@ export async function runBg3Test(
       const loadTimeoutMs = armExpiresAtEpochMs - loadStartedAt.getTime();
       if (loadTimeoutMs <= 0) {
         throw new Bg3TestTimeoutError(
-          `Timed out after ${scenario.timeoutMs} ms before verifying the loaded save`,
+          `Timed out after ${timeoutMs} ms before verifying the loaded save`,
         );
       }
       await platform.waitForSaveLoaded(
@@ -384,7 +467,7 @@ export async function runBg3Test(
       const commandTimeoutMs = armExpiresAtEpochMs - commandCreatedAt.getTime();
       if (commandTimeoutMs <= 0) {
         throw new Bg3TestTimeoutError(
-          `Timed out after ${scenario.timeoutMs} ms before sending the scenario command`,
+          `Timed out after ${timeoutMs} ms before sending the scenario command`,
         );
       }
       const command: Bg3TestCommand = {
@@ -431,9 +514,15 @@ export async function runBg3Test(
       const newSaveId = await platform.validateNewSave(runId, saveTimeoutMs);
       platform.writeOutput(`SAVE ${newSaveId}`);
     }
+    if (scenario.launch.kind === "character-creation" && bg3CampaignNeverStarted(result.error?.code)) {
+      platform.writeOutput(`NOT-STARTED ${scenario.id}: ${result.error?.code}; the scenario was not judged`);
+      onNeverStarted?.(result.error?.code as string);
+      return 1;
+    }
     platform.writeOutput(
       `${result.status === "passed" ? "PASS" : "FAIL"} ${scenario.id}`,
     );
+    if (arm.menuReturnProbe === true && !(await runMenuReturnProbe(platform, arm))) return 1;
     return result.status === "passed" ? 0 : 1;
   };
 

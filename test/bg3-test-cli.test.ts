@@ -304,7 +304,7 @@ describe("bg3:test CLI", () => {
 
     expect(exitCode).toBe(1);
     expect(output).toContain(
-      "ERROR timeout: Timed out after 360000 ms waiting for result for run-timeout",
+      "ERROR timeout: Timed out after 540000 ms waiting for result for run-timeout",
     );
     expect(terminatedProcesses).toEqual([
       { pid: 4102, startTimeTicks: "778899" },
@@ -1224,7 +1224,8 @@ describe("bg3:test CLI", () => {
     );
 
     expect(exitCode).toBe(0);
-    expect(observedTimeouts).toEqual([120_000, 240_000, 180_000]);
+    // The 360 seconds of the scenario plus the 180 that a launch may take.
+    expect(observedTimeouts).toEqual([120_000, 420_000, 360_000]);
   });
 
   it("does not launch when the run is already interrupted", async () => {

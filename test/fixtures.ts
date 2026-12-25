@@ -5,7 +5,9 @@ import type { NodeBg3TestPlatformOptions } from "../src/node-platform.js";
 import {
   createBg3TestScenarioCatalog,
   type Bg3ProtectedSaves,
+  type Bg3RequiredMods,
   type Bg3TestScenarioCatalogDefinition,
+  type Bg3TestScenarioDefinition,
 } from "../src/scenario-catalog.js";
 
 export const harnessMod = { name: "BG3 In-Game Harness", uuid: "41d551b8-e0c1-4c12-8a29-1be03b5f9054" } as const;
@@ -21,6 +23,30 @@ export const FIXTURE_LSV_SHA256 = "5f2b1c0e9d8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1
 export const testProtectedSaves: Bg3ProtectedSaves = { ids: ["ProtectedSave"], prefixes: ["777"] };
 
 export const creationMods = { ordered: [uiPreloadMod, rulesMod, introSkipMod, harnessMod, exampleMod], present: [] };
+
+/** A new campaign that is discarded without saving, or one that saves a fixture. */
+export function campaignScenario(
+  id: string,
+  overrides: { savePolicy?: "create-test-fixture"; mods?: Bg3RequiredMods } = {},
+): Bg3TestScenarioDefinition {
+  return {
+    id,
+    ownerModUuid: exampleMod.uuid,
+    savePolicy: overrides.savePolicy ?? "discard-campaign",
+    timeoutMs: 600_000,
+    requiredAssertionIds: ["probe-ready"],
+    launch: {
+      kind: "character-creation",
+      creationPlan: {
+        kind: "background",
+        backgroundUuid: "56c19b4a-f7b7-4aba-ba1f-0ade44a98560",
+        backgroundName: "Example Background",
+        requiredTransitionModUuid: introSkipMod.uuid,
+      },
+    },
+    requiredMods: overrides.mods ?? creationMods,
+  };
+}
 
 export const testCatalogDefinition: Bg3TestScenarioCatalogDefinition = {
   harnessModUuid: harnessMod.uuid,

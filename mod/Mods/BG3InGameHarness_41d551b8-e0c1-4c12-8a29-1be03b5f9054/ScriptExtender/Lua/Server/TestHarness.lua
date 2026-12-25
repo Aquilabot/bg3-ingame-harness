@@ -12,9 +12,15 @@ local TEST_SAVE_START_TIMEOUT_MS = 10000
 local TEST_SAVE_FINALIZATION_RESERVE_MS = 8000
 local CLEANUP_CHECK_POLL_MS = 100
 local CLEANUP_CHECK_TIMEOUT_MS = 5000
+-- A barrier that is still pending may go on while the command has not expired: leaving Force
+-- Turn Based can wait for the world's own turn, which took six to nine seconds when it was
+-- measured, and a relaunch of the game costs far more than the wait.
+local CLEANUP_BARRIER_TIMEOUT_MS = 20000
 local MAX_ASSERTIONS = 4096
 local MAX_IDENTIFIER_LENGTH = 100
 local MAX_MESSAGE_LENGTH = 4000
+-- What an error may take of a message that also tells how the cleanup failed.
+local MAX_PRIMARY_LENGTH = 3000
 local MAX_RESULT_BYTES = 1048576
 local MAX_CHECKPOINTS = 256
 local MAX_CHECKPOINT_FIELDS = 32
@@ -34,6 +40,9 @@ local contextExtensions = {}
 local finishRun
 local startSessionReloadWatch
 local sessionReloadWatching = false
+-- The world of this Lua state, only in a session that may reuse it: its Baseline, or the
+-- Failure to read one, how many scenarios Ran in it and why the last one left it Unsettled.
+local loadedWorld = nil
 
 -- ClockEpoch counts whole seconds; these timestamps only place a run inside its window.
 local function epochMilliseconds()
@@ -111,6 +120,65 @@ local function hasOnlyKeys(value, allowedKeys)
     return true
 end
 
+-- A race may ask for several passives at once: at most two native selectors, told apart by
+-- capacity, each filled completely with distinct exact Stats ids (racePassiveGroups).
+local function isArrayOf(value, count)
+    if type(value) ~= "table" or #value ~= count then return false end
+    for key in pairs(value) do
+        if type(key) ~= "number" or key < 1 or key > count or key % 1 ~= 0 then return false end
+    end
+    return true
+end
+
+local function validateRacePassiveGroups(groups)
+    if type(groups) ~= "table" or #groups < 1 or #groups > 2 or not isArrayOf(groups, #groups) then return false end
+    local capacities, ids = {}, {}
+    for _, group in ipairs(groups) do
+        if type(group) ~= "table" then return false end
+        for key in pairs(group) do
+            if key ~= "capacity" and key ~= "passiveIds" then return false end
+        end
+        local capacity = group.capacity
+        if type(capacity) ~= "number" or capacity % 1 ~= 0 or capacity < 1 or capacity > 9 or capacities[capacity] then
+            return false
+        end
+        capacities[capacity] = true
+        if not isArrayOf(group.passiveIds, capacity) then return false end
+        for _, id in ipairs(group.passiveIds) do
+            if type(id) ~= "string" or #id > 150 or id:match("^[A-Za-z][A-Za-z0-9_]*$") == nil or ids[id] then
+                return false
+            end
+            ids[id] = true
+        end
+    end
+    return true
+end
+
+local function sameRacePassiveGroups(left, right)
+    if left == nil or right == nil then return left == nil and right == nil end
+    if #left ~= #right then return false end
+    for index, group in ipairs(left) do
+        local other = right[index]
+        if type(other) ~= "table" or group.capacity ~= other.capacity
+            or type(other.passiveIds) ~= "table" or #group.passiveIds ~= #other.passiveIds then return false end
+        for slot, id in ipairs(group.passiveIds) do
+            if other.passiveIds[slot] ~= id then return false end
+        end
+    end
+    return true
+end
+
+local function copyRacePassiveGroups(groups)
+    if groups == nil then return nil end
+    local copy = {}
+    for index, group in ipairs(groups) do
+        local ids = {}
+        for slot, id in ipairs(group.passiveIds) do ids[slot] = id end
+        copy[index] = { capacity = group.capacity, passiveIds = ids }
+    end
+    return copy
+end
+
 local CREATION_PLAN_KEYS = {
     kind = true,
     backgroundUuid = true,
@@ -119,6 +187,7 @@ local CREATION_PLAN_KEYS = {
     raceUuid = true,
     subRaceUuid = true,
     racePassiveId = true,
+    racePassiveGroups = true,
     requiredTransitionModUuid = true
 }
 
@@ -135,6 +204,8 @@ local function validateCreationPlan(plan)
         and (plan.racePassiveId == nil or isUuid(plan.raceUuid)
             and type(plan.racePassiveId) == "string" and #plan.racePassiveId <= 150
             and plan.racePassiveId:match("^[A-Za-z][A-Za-z0-9_]*$") ~= nil)
+        and (plan.racePassiveGroups == nil or isUuid(plan.raceUuid) and plan.racePassiveId == nil
+            and validateRacePassiveGroups(plan.racePassiveGroups))
 end
 
 local function isNonNegativeInteger(value)
@@ -225,12 +296,15 @@ local SESSION_KEYS = {
     sessionId = true,
     position = true,
     launchRunId = true,
-    previousRunId = true
+    previousRunId = true,
+    reuseWorld = true
 }
 
--- A session runs several runtime scenarios in one launch and reloads the
--- fixture save in game before each one after the first. Position 1 is the
--- launch run; every later position names the run it follows.
+-- A session runs several scenarios that never save in one launch. Before each
+-- one after the first, the game goes back to the session start: this state
+-- reloads the fixture save, or the client state of a discarded campaign returns
+-- to the main menu. Position 1 is the launch run; every later position names
+-- the run it follows. validateArm already ties each save policy to its mode.
 local function validateSessionTarget(arm)
     local session = arm.session
     if session == nil then
@@ -238,12 +312,12 @@ local function validateSessionTarget(arm)
     end
     if type(session) ~= "table"
         or not hasOnlyKeys(session, SESSION_KEYS)
-        or arm.mode ~= "runtime"
-        or arm.savePolicy ~= "never"
+        or arm.savePolicy == "create-test-fixture"
         or not isSafeRunId(session.sessionId)
         or not isSafeRunId(session.launchRunId)
         or not isPositiveInteger(session.position)
-        or session.position > MAX_SESSION_POSITION then
+        or session.position > MAX_SESSION_POSITION
+        or session.reuseWorld ~= nil and (session.reuseWorld ~= true or arm.mode ~= "runtime") then
         return false
     end
     if session.position == 1 then
@@ -305,6 +379,7 @@ local function validateCommand(command, arm)
         and command.creationPlan.raceUuid == arm.creationPlan.raceUuid
         and command.creationPlan.subRaceUuid == arm.creationPlan.subRaceUuid
         and command.creationPlan.racePassiveId == arm.creationPlan.racePassiveId
+        and sameRacePassiveGroups(command.creationPlan.racePassiveGroups, arm.creationPlan.racePassiveGroups)
         and command.creationPlan.requiredTransitionModUuid
             == arm.creationPlan.requiredTransitionModUuid
 end
@@ -621,6 +696,19 @@ local function readErrorInput(state)
     return nil, false
 end
 
+-- Why the world of a finished run may not even be compared, or nil. A run that passed or
+-- failed, or that its own scenario ended with an error, got here through a settled cleanup
+-- barrier, its cleanup and the checks after it. Every other error was written by the harness: a
+-- timeout, whose steps may still be running, a cleanup that failed or was withheld, or a broken
+-- protocol.
+local function unsettledWorld(state, persisted, status, errorValue)
+    if not persisted then return "the result of the previous scenario was not persisted" end
+    if state.CleanupFailure ~= nil then return "the previous scenario did not end cleanly: " .. state.CleanupFailure end
+    if status ~= "error" or errorValue.code == "cleanup-found-fault"
+        or state.OwnErrorCode ~= nil and errorValue.code == state.OwnErrorCode then return nil end
+    return "the previous scenario did not end cleanly: " .. tostring(errorValue.code)
+end
+
 local function persistFinalResult(state, status, errorValue)
     local completedAtEpochMs = math.max(
         state.StartedAtEpochMs,
@@ -658,7 +746,10 @@ local function persistFinalResult(state, status, errorValue)
         if activeRun == state then
             activeRun = nil
         end
-        if persisted and state.Arm.session ~= nil then
+        if loadedWorld ~= nil then
+            loadedWorld.Unsettled = unsettledWorld(state, persisted, status, errorValue)
+        end
+        if persisted then
             startSessionReloadWatch(state.Arm)
         end
     end)
@@ -727,6 +818,26 @@ local function requestAutoSave(state)
     return true, nil
 end
 
+-- A cleanup that failed makes the run an error, but never hides what the scenario had failed for:
+-- the first error keeps its code and comes first, and without one the failed assertions do.
+-- The code of the cleanup alone would be all that a report shows.
+local function cleanupFailed(state, code, reason)
+    state.CleanupFailure = state.CleanupFailure or code
+    local first = state.FinalError
+    if first == nil then
+        local failed = {}
+        for _, assertion in ipairs(state.Assertions) do
+            if not assertion.passed then failed[#failed + 1] = assertion.id end
+        end
+        if #failed > 0 then reason = "failed assertions: " .. table.concat(failed, ", ") .. "; the cleanup failed too: " .. reason end
+    else
+        reason = truncateString(first.message, MAX_PRIMARY_LENGTH) .. "; the cleanup failed too, " .. code .. ": " .. reason
+        code = first.code
+    end
+    state.FinalStatus = "error"
+    state.FinalError = { code = code, message = truncateString(reason, MAX_MESSAGE_LENGTH) }
+end
+
 local function runCleanup(state)
     if state.CleanupDone then
         return
@@ -745,14 +856,7 @@ local function runCleanup(state)
         end
     end
     if #cleanupErrors > 0 then
-        if state.FinalError ~= nil then
-            table.insert(cleanupErrors, 1, state.FinalError.code .. ": " .. state.FinalError.message)
-        end
-        state.FinalStatus = "error"
-        state.FinalError = {
-            code = "scenario-cleanup-error",
-            message = table.concat(cleanupErrors, "; ")
-        }
+        cleanupFailed(state, "scenario-cleanup-error", table.concat(cleanupErrors, "; "))
     end
 end
 
@@ -762,11 +866,7 @@ local function persistStateResult(state)
     state.CleanupCheckStarted = true
     local waitedMs = 0
     local function completeCleanupError(message)
-        if state.FinalError ~= nil then
-            message = state.FinalError.message .. "; " .. message
-        end
-        state.FinalStatus = "error"
-        state.FinalError = { code = "scenario-cleanup-error", message = message }
+        cleanupFailed(state, "scenario-cleanup-error", message)
         persistFinalResult(state, state.FinalStatus, state.FinalError)
     end
     local function poll()
@@ -1204,10 +1304,12 @@ continueFinalization = function(state)
     startSaveIntent(state)
 end
 
-finishRun = function(state, status, errorValue)
+-- `own` marks an error that the scenario itself ended with.
+finishRun = function(state, status, errorValue, own)
     if state.Completed or state.Finalizing then
         return
     end
+    state.OwnErrorCode = own and errorValue.code or nil
     state.Finalizing = true
     state.FinalStatus = status
     state.FinalError = errorValue
@@ -1254,26 +1356,34 @@ finishRun = function(state, status, errorValue)
         -- alive until then if a client task might still refer to them.
         state.CleanupDone = true
         state.CleanupChecks = {}
-        local message = "Cleanup barrier did not settle; fixture cleanup withheld: " .. reason
-        if state.FinalError ~= nil then
-            message = state.FinalError.code .. ": " .. state.FinalError.message .. "; " .. message
-        end
-        state.FinalStatus = "error"
-        state.FinalError = { code = "scenario-cleanup-barrier-error",
-            message = truncateString(message, MAX_MESSAGE_LENGTH) }
+        cleanupFailed(state, "scenario-cleanup-barrier-error",
+            "Cleanup barrier did not settle; fixture cleanup withheld: " .. reason)
         finalize()
     end
     local waited = 0
     local function awaitBarriers()
-        local pending, failures = {}, {}
+        local pending, failures, faults = {}, {}, {}
         for _, check in ipairs(state.CleanupBarriers or {}) do
-            local ok, settled = pcall(check.Run)
+            -- A settled barrier may add { Fault = message }: the run fails, the cleanup proceeds.
+            local ok, settled, extra = pcall(check.Run)
             if not ok or type(settled) ~= "boolean" then
                 failures[#failures + 1] = check.Label .. ": " .. tostring(settled)
-            elseif not settled then pending[#pending + 1] = check.Label end
+            elseif not settled then pending[#pending + 1] = check.Label
+            elseif type(extra) == "table" and type(extra.Fault) == "string" then faults[#faults + 1] = extra.Fault end
         end
-        if #failures == 0 and #pending == 0 then finalize(); return end
-        if #failures > 0 or waited >= CLEANUP_CHECK_TIMEOUT_MS then
+        if #failures == 0 and #pending == 0 then
+            if #faults > 0 then
+                local message = table.concat(faults, "; ")
+                if state.FinalError ~= nil then
+                    setFinalError(state, state.FinalError.code, state.FinalError.message .. "; " .. message)
+                else setFinalError(state, "cleanup-found-fault", message) end
+            end
+            finalize()
+            return
+        end
+        local expired = waited >= CLEANUP_BARRIER_TIMEOUT_MS
+            or waited >= CLEANUP_CHECK_TIMEOUT_MS and epochMilliseconds() >= state.Command.expiresAtEpochMs - 2000
+        if #failures > 0 or expired then
             withholdCleanup(table.concat(#failures > 0 and failures or pending, "; "))
             return
         end
@@ -1318,6 +1428,73 @@ local function waitForErrorInput(state)
     end)
 end
 
+-- A run that command, arm and registration all end without a save: the runtime scenarios on
+-- the fixed save and the new campaigns that are discarded. Only these own a fixture, and the
+-- cleanup that a fixture and its turns need.
+local function neverSaves(state)
+    if state.Command.mode == "runtime" then return state.Command.savePolicy == "never" end
+    return state.Command.mode == "character-creation" and state.Command.savePolicy == "discard-campaign"
+        and state.Command.saveId == NEW_CAMPAIGN_SAVE_ID and state.Scenario.SavePolicy == "discard-campaign"
+end
+
+-- What the context asks of its arguments. Your own offline tests may call these very functions
+-- from their context double, so that they refuse what a run in the game would refuse, such as a
+-- list among the fields of a checkpoint.
+function TestHarness.CheckCheckpoint(phase, fields)
+    if type(phase) ~= "string" or #phase == 0 or #phase > 100
+        or not phase:match("^[A-Za-z0-9][A-Za-z0-9._-]*$")
+        or type(fields) ~= "table" or getmetatable(fields) ~= nil then
+        error("Checkpoints require a bounded phase and a plain scalar field map")
+    end
+    local data, count = {}, 0
+    for key, value in pairs(fields) do
+        count = count + 1
+        local kind = type(value)
+        if count > MAX_CHECKPOINT_FIELDS or type(key) ~= "string" or #key == 0 or #key > 64
+            or not key:match("^[A-Za-z][A-Za-z0-9_]*$")
+            or (kind ~= "string" and kind ~= "number" and kind ~= "boolean")
+            or (kind == "string" and #value > MAX_CHECKPOINT_STRING)
+            or (kind == "number" and (value ~= value or value == math.huge or value == -math.huge)) then
+            error("Checkpoint fields must be bounded strings, finite numbers or booleans")
+        end
+        data[key] = value
+    end
+    return data
+end
+
+function TestHarness.CheckCheckpointCount(count)
+    if count > MAX_CHECKPOINTS then error("Scenario checkpoint limit exceeded") end
+end
+
+function TestHarness.CheckAssertion(id, passed, message, recorded)
+    if not isBoundedNonBlankString(id, MAX_IDENTIFIER_LENGTH) or recorded then
+        error("Scenario assertions require unique identifiers of at most 100 characters")
+    end
+    if type(passed) ~= "boolean"
+        or not isBoundedNonBlankString(message, MAX_MESSAGE_LENGTH) then
+        error("Scenario assertions require a boolean result and a message of at most 4000 characters")
+    end
+end
+
+function TestHarness.CheckCleanup(callback)
+    if type(callback) ~= "function" then
+        error("Scenario cleanup requires a callback")
+    end
+end
+
+function TestHarness.CheckCleanupPredicate(label, callback)
+    if not isBoundedNonBlankString(label, 1000) or type(callback) ~= "function" then
+        error("Cleanup checks and barriers require a label and a predicate")
+    end
+end
+
+function TestHarness.CheckError(code, message)
+    if not isBoundedNonBlankString(code, MAX_IDENTIFIER_LENGTH)
+        or not isBoundedNonBlankString(message, MAX_MESSAGE_LENGTH) then
+        error("Scenario errors require bounded non-empty code and message strings")
+    end
+end
+
 local function createContext(state)
     local context = {}
 
@@ -1325,26 +1502,9 @@ local function createContext(state)
     -- unless this returns true. No delayed retry can resume an expired scenario.
     function context:Checkpoint(phase, fields)
         if state.Completed or state.Finalizing then return false end
-        if type(phase) ~= "string" or #phase == 0 or #phase > 100
-            or not phase:match("^[A-Za-z0-9][A-Za-z0-9._-]*$")
-            or type(fields) ~= "table" or getmetatable(fields) ~= nil then
-            error("Checkpoints require a bounded phase and a plain scalar field map")
-        end
-        local data, count = {}, 0
-        for key, value in pairs(fields) do
-            count = count + 1
-            local kind = type(value)
-            if count > MAX_CHECKPOINT_FIELDS or type(key) ~= "string" or #key == 0 or #key > 64
-                or not key:match("^[A-Za-z][A-Za-z0-9_]*$")
-                or (kind ~= "string" and kind ~= "number" and kind ~= "boolean")
-                or (kind == "string" and #value > MAX_CHECKPOINT_STRING)
-                or (kind == "number" and (value ~= value or value == math.huge or value == -math.huge)) then
-                error("Checkpoint fields must be bounded strings, finite numbers or booleans")
-            end
-            data[key] = value
-        end
+        local data = TestHarness.CheckCheckpoint(phase, fields)
         local sequence = (state.CheckpointSequence or 0) + 1
-        if sequence > MAX_CHECKPOINTS then error("Scenario checkpoint limit exceeded") end
+        TestHarness.CheckCheckpointCount(sequence)
         state.CheckpointSequence = sequence
         local filePath = runPath(state.Command.runId, string.format("checkpoint-%04d.json", sequence))
         local value = { schemaVersion = 1, runId = state.Command.runId, scenarioId = state.Command.scenarioId,
@@ -1367,14 +1527,7 @@ local function createContext(state)
         if state.Completed or state.Finalizing then
             return
         end
-        if not isBoundedNonBlankString(id, MAX_IDENTIFIER_LENGTH)
-            or state.AssertionIds[id] then
-            error("Scenario assertions require unique identifiers of at most 100 characters")
-        end
-        if type(passed) ~= "boolean"
-            or not isBoundedNonBlankString(message, MAX_MESSAGE_LENGTH) then
-            error("Scenario assertions require a boolean result and a message of at most 4000 characters")
-        end
+        TestHarness.CheckAssertion(id, passed, message, id ~= nil and state.AssertionIds[id])
         if #state.Assertions >= MAX_ASSERTIONS then
             error("Scenario cannot emit more than 4096 assertions")
         end
@@ -1398,30 +1551,27 @@ local function createContext(state)
         if state.Completed or state.Finalizing then
             return
         end
-        if type(callback) ~= "function" then
-            error("Scenario cleanup requires a callback")
-        end
+        TestHarness.CheckCleanup(callback)
         table.insert(state.CleanupCallbacks, callback)
     end
 
     function context:DeferCheck(label, callback)
-        if state.Completed or state.Finalizing or state.Command.mode ~= "runtime"
-            or state.Command.savePolicy ~= "never" then
-            error("Cleanup checks require an active runtime scenario without saving")
+        if state.Completed or state.Finalizing or not neverSaves(state) then
+            error("Cleanup checks require an active runtime scenario without saving or a discarded new campaign")
         end
-        if not isBoundedNonBlankString(label, 1000) or type(callback) ~= "function" then
-            error("Cleanup checks require a label and a predicate")
-        end
+        TestHarness.CheckCleanupPredicate(label, callback)
         state.CleanupChecks = state.CleanupChecks or {}
         table.insert(state.CleanupChecks, { Label = label, Run = callback })
     end
 
     function context:BeforeCleanup(label, callback)
-        local permitted = (state.Command.mode == "runtime" and state.Command.savePolicy == "never")
+        local permitted = neverSaves(state)
             or (state.Command.mode == "character-creation" and state.Command.savePolicy == "create-test-fixture"
                 and state.Command.saveId == "__new_campaign__" and state.Scenario.SavePolicy == "create-test-fixture")
-        if state.Completed or state.Finalizing or not permitted or not isBoundedNonBlankString(label, 1000)
-            or type(callback) ~= "function" then error("Cleanup barriers require an active permitted scenario") end
+        if state.Completed or state.Finalizing or not permitted then
+            error("Cleanup barriers require an active permitted scenario")
+        end
+        TestHarness.CheckCleanupPredicate(label, callback)
         state.CleanupBarriers = state.CleanupBarriers or {}
         table.insert(state.CleanupBarriers, { Label = label, Run = callback })
     end
@@ -1439,6 +1589,7 @@ local function createContext(state)
             raceUuid = plan.raceUuid,
             subRaceUuid = plan.subRaceUuid,
             racePassiveId = plan.racePassiveId,
+            racePassiveGroups = copyRacePassiveGroups(plan.racePassiveGroups),
             requiredTransitionModUuid = plan.requiredTransitionModUuid
         }
     end
@@ -1451,20 +1602,47 @@ local function createContext(state)
     end
 
     function context:CreateFixture()
-        -- A fixture never saves. It serves runtime scenarios on the fixed save and new campaigns
-        -- that command, arm and registration all discard unsaved; a fixture-creating campaign
-        -- keeps refusing it.
-        local runtime = state.Command.mode == "runtime" and state.Command.savePolicy == "never"
-        local discarded = state.Command.mode == "character-creation"
-            and state.Command.savePolicy == "discard-campaign" and state.Command.saveId == "__new_campaign__"
-            and state.Scenario.SavePolicy == "discard-campaign"
-        if state.Completed or state.Finalizing or not (runtime or discarded) then
+        -- A fixture never saves; a fixture-creating campaign keeps refusing it.
+        if state.Completed or state.Finalizing or not neverSaves(state) then
             error("Runtime fixtures require an active runtime scenario without saving or a discarded new campaign")
+        end
+        if state.RuntimeFixtures == nil then
+            Mods.BG3InGameHarness.CastRefusals.Watch(self, state.Command.scenarioId)
         end
         local fixture = Mods.BG3InGameHarness.RuntimeFixture.Create(self)
         state.RuntimeFixtures = state.RuntimeFixtures or {}
         state.RuntimeFixtures[fixture] = true
+        self:BeforeCleanup("runtime fixture characters built", function() return fixture:Built() end)
         return fixture
+    end
+
+    -- Names the avatar that this new campaign created. BG3 refuses a spell that it has just given to
+    -- such an avatar, so the fixtures of the run let its spells settle before a cast.
+    function context:SetCreatedAvatar(actor)
+        actor = Mods.BG3InGameHarness.EntityIdentity.Canonical(actor)
+        if state.Completed or state.Finalizing or state.Command.mode ~= "character-creation" or not isUuid(actor) then
+            error("A created avatar requires an active new campaign and its character")
+        end
+        self.CreatedAvatar = actor
+    end
+
+    -- Whether a fixture of this run made the actor. The creature that the player controls, which
+    -- GetHostCharacter names, may be one of them.
+    function context:OwnsActor(actor)
+        for fixture in pairs(state.RuntimeFixtures or {}) do
+            if fixture:OwnsActor(actor) then return true end
+        end
+        return false
+    end
+
+    -- Every character that the fixtures of this run made and still answer for.
+    function context:OwnedCharacters()
+        local actors = {}
+        for fixture in pairs(state.RuntimeFixtures or {}) do
+            for _, actor in ipairs(fixture:OwnedCharacters()) do actors[#actors + 1] = actor end
+        end
+        table.sort(actors)
+        return actors
     end
 
     function context:RequestTestSave()
@@ -1505,7 +1683,7 @@ local function createContext(state)
                 code = "required-assertions-missing",
                 message = "Scenario omitted required assertions: "
                     .. table.concat(missingRequired, ", ")
-            })
+            }, true)
             return
         end
         if status == "passed"
@@ -1523,14 +1701,11 @@ local function createContext(state)
     end
 
     function context:Error(code, message)
-        if not isBoundedNonBlankString(code, MAX_IDENTIFIER_LENGTH)
-            or not isBoundedNonBlankString(message, MAX_MESSAGE_LENGTH) then
-            error("Scenario errors require bounded non-empty code and message strings")
-        end
+        TestHarness.CheckError(code, message)
         finishRun(state, "error", {
             code = code,
             message = message
-        })
+        }, true)
     end
 
     -- Extensions add scenario-specific operations without changing the core
@@ -1577,7 +1752,7 @@ local function runRegisteredScenario(state)
         finishRun(state, "error", {
             code = "scenario-error",
             message = truncateString(scenarioError, MAX_MESSAGE_LENGTH)
-        })
+        }, true)
     end
 end
 
@@ -1707,6 +1882,10 @@ local function executeScenario(command, arm)
         SaveAcknowledgedAtEpochMs = nil
     }
     activeRun = state
+    if loadedWorld ~= nil then
+        loadedWorld.Ran = loadedWorld.Ran + 1
+        loadedWorld.Unsettled = "the previous scenario has no result"
+    end
     state.TimeoutTimer = Ext.Timer.WaitForRealtime(remainingMs, function()
         finishRun(state, "error", {
             code = "scenario-timeout",
@@ -1737,6 +1916,40 @@ local function executeScenario(command, arm)
     )
 end
 
+-- Before the first scenario of a load that others may reuse, and only then, reads the world
+-- as the save left it. A world that cannot be read or does not settle still runs its
+-- scenario: it is only never reused.
+local function withLoadedWorld(arm, run)
+    if arm.session == nil or arm.session.reuseWorld ~= true or loadedWorld ~= nil then
+        run()
+        return
+    end
+    loadedWorld = { Ran = 0 }
+    local continued = false
+    local function captured(baseline, failure)
+        if continued then return end
+        continued = true
+        loadedWorld.Baseline = baseline
+        loadedWorld.Failure = baseline == nil and truncateString(failure, 900) or nil
+        saveProtocolArtifact(runPath(arm.runId, "world-baseline.json"), {
+            schemaVersion = PROTOCOL_VERSION,
+            runId = arm.runId,
+            scenarioId = arm.scenarioId,
+            status = baseline ~= nil and "captured" or "unavailable",
+            readMs = baseline ~= nil and baseline.ReadMs or nil,
+            settledMs = baseline ~= nil and baseline.SettledMs or nil,
+            reason = loadedWorld.Failure
+        })
+        run()
+    end
+    local started, failure = pcall(function()
+        Mods.BG3InGameHarness.WorldBaseline.Capture(captured)
+    end)
+    if not started then
+        captured(nil, "the baseline could not be read: " .. tostring(failure))
+    end
+end
+
 local function waitForCommand(arm)
     local poll
     poll = function()
@@ -1759,7 +1972,7 @@ local function waitForCommand(arm)
             return
         end
 
-        executeScenario(command, arm)
+        withLoadedWorld(arm, function() executeScenario(command, arm) end)
     end
 
     Ext.Timer.WaitForRealtime(COMMAND_POLL_MS, poll)
@@ -1787,6 +2000,7 @@ local function continuesSession(nextArm, finishedArm)
         and nextSession.previousRunId == finishedArm.runId
 end
 
+-- A reload request and a reuse request carry the same fields.
 local function validReloadRequest(request, nextArm, finishedArm, now)
     return type(request) == "table"
         and request.schemaVersion == PROTOCOL_VERSION
@@ -1827,16 +2041,125 @@ local function requestFixtureReload(saveId)
     end)
 end
 
--- After a session run's result is persisted, its server state waits for the
--- runner to arm the next run and request the reload, then acknowledges and
+-- What the startup bridge writes for a run whose Lua state is new: the closed autosave gate
+-- and the load order. In a reused world no bridge runs again, so this state reads both anew.
+local function writeReusedStartEvidence(nextArm)
+    local now = clampToArm(nextArm, epochMilliseconds())
+    local read, loadOrder = pcall(function()
+        local order = {}
+        for _, uuid in ipairs(Ext.Mod.GetLoadOrder()) do
+            order[#order + 1] = string.lower(tostring(uuid))
+        end
+        return order
+    end)
+    return read and #loadOrder > 0
+        and saveProtocolArtifact(runPath(nextArm.runId, "autosave-guard.json"), {
+            schemaVersion = PROTOCOL_VERSION,
+            runId = nextArm.runId,
+            scenarioId = nextArm.scenarioId,
+            status = "suppressed",
+            suppressedAtEpochMs = now
+        })
+        and saveProtocolArtifact(runPath(nextArm.runId, "mod-load.json"), {
+            schemaVersion = PROTOCOL_VERSION,
+            runId = nextArm.runId,
+            scenarioId = nextArm.scenarioId,
+            status = "observed",
+            observedAtEpochMs = now,
+            loadOrder = loadOrder
+        })
+end
+
+-- Answers whether the next arm may go on in this world. A refusal names what differs from
+-- the first reading of the load and is no error: refused() waits for the reload request.
+-- `restored` names what had to be undone first, for whoever reads the verdict later.
+-- An acceptance admits the run as SessionLoaded would after a reload, and the command, the
+-- autosave guard and the expiry are checked again like there.
+local function answerReuse(nextArm, finishedArm, refused)
+    local answered = false
+    local function answer(difference, restored)
+        if answered then return end
+        answered = true
+        local currentArm = loadJson(ARM_PATH)
+        if activeRun ~= nil or type(currentArm) ~= "table" or currentArm.runId ~= nextArm.runId then
+            sessionReloadWatching = false
+            writeReloadError(nextArm, "reload-arm-changed", "The armed run changed before the world reuse")
+            return
+        end
+        if epochMilliseconds() >= nextArm.expiresAtEpochMs then
+            sessionReloadWatching = false
+            writeReloadError(nextArm, "invalid-reload-request", "The armed run expired during the world comparison")
+            return
+        end
+        local guardOk, guardError = requireAutoSaveSuppressed()
+        if not guardOk then
+            sessionReloadWatching = false
+            writeReloadError(nextArm, "autosave-guard-lost", guardError)
+            return
+        end
+        if difference == nil and not writeReusedStartEvidence(nextArm) then
+            difference = "the start evidence of the next run could not be written"
+        end
+        writeProtocolArtifactWithRetry(
+            runPath(nextArm.runId, "reuse-answer.json"),
+            {
+                schemaVersion = PROTOCOL_VERSION,
+                runId = nextArm.runId,
+                scenarioId = nextArm.scenarioId,
+                sessionId = nextArm.session.sessionId,
+                previousRunId = finishedArm.runId,
+                saveId = nextArm.saveId,
+                status = difference == nil and "reused" or "refused",
+                scenariosSinceLoad = loadedWorld ~= nil and loadedWorld.Ran or 0,
+                difference = difference ~= nil and truncateString(difference, 1000) or nil,
+                restored = restored ~= nil and truncateString(restored, 1000) or nil,
+                answeredAtEpochMs = clampToArm(nextArm, epochMilliseconds())
+            },
+            "world reuse answer for " .. nextArm.runId,
+            function(persisted)
+                if not persisted then
+                    sessionReloadWatching = false
+                    writeReloadError(nextArm, "reload-ack-write-failed", "Could not persist the world reuse answer")
+                elseif difference ~= nil then
+                    refused()
+                else
+                    sessionReloadWatching = false
+                    armedRunId = nextArm.runId
+                    waitForCommand(nextArm)
+                end
+            end
+        )
+    end
+    if loadedWorld == nil or loadedWorld.Baseline == nil then
+        answer(loadedWorld ~= nil and loadedWorld.Failure or "no baseline of this load")
+        return
+    end
+    if loadedWorld.Unsettled ~= nil then
+        answer(loadedWorld.Unsettled)
+        return
+    end
+    local started, failure = pcall(function()
+        Mods.BG3InGameHarness.WorldBaseline.Compare(loadedWorld.Baseline, answer)
+    end)
+    if not started then
+        answer("the world could not be compared: " .. tostring(failure))
+    end
+end
+
+-- After the result of a runtime session run is persisted, its server state waits
+-- for the runner to arm the next run and request the reload, then acknowledges and
 -- reloads the exact fixture. Reloading destroys this Lua state. It never
--- reloads for an arm that does not continue its own session.
+-- reloads for an arm that does not continue its own session. A campaign session
+-- has no save to load: Client/MenuReturn.lua answers its requests. The runner may ask
+-- first whether the next run can go on in this world; after a refusal the same watch
+-- waits for its reload request.
 startSessionReloadWatch = function(finishedArm)
-    if finishedArm.session == nil or sessionReloadWatching then
+    if finishedArm.session == nil or finishedArm.mode ~= "runtime" or sessionReloadWatching then
         return
     end
     sessionReloadWatching = true
     local deadline = epochMilliseconds() + SESSION_RELOAD_WATCH_MS
+    local refusedRunId = nil
     local poll
     local function schedule()
         local scheduled = pcall(Ext.Timer.WaitForRealtime, SESSION_RELOAD_POLL_MS, poll)
@@ -1863,7 +2186,20 @@ startSessionReloadWatch = function(finishedArm)
         end
         local request, requestError = loadJson(runPath(nextArm.runId, "reload-request.json"))
         if requestError == "missing" then
-            schedule()
+            local reuse, reuseError = loadJson(runPath(nextArm.runId, "reuse-request.json"))
+            if reuseError == "missing" or refusedRunId == nextArm.runId then
+                schedule()
+                return
+            end
+            if reuseError ~= nil or nextArm.session.reuseWorld ~= true
+                or not validReloadRequest(reuse, nextArm, finishedArm, now) then
+                writeReloadError(nextArm, "invalid-reload-request", "Reuse request does not match the next session arm")
+                return
+            end
+            answerReuse(nextArm, finishedArm, function()
+                refusedRunId = nextArm.runId
+                schedule()
+            end)
             return
         end
         if requestError ~= nil or not validReloadRequest(request, nextArm, finishedArm, now) then
@@ -1914,7 +2250,7 @@ end
 
 -- A session run starts in a fresh server state. A state recreated after the
 -- run started never runs it again, and a later position needs the
--- acknowledgement the previous state wrote right before it reloaded.
+-- acknowledgement the previous run wrote right before it went back to the start.
 local function admitSessionRun(arm)
     if runArtifactExists(arm.runId, "result.json") then
         return false, nil, nil
@@ -1994,6 +2330,10 @@ Ext.Events.SessionLoaded:Subscribe(function()
         return
     end
     if armedRunId ~= nil then
+        return
+    end
+    -- The menu return probe opens a second campaign after the result, and its scenario never runs again.
+    if arm.menuReturnProbe == true and runArtifactExists(arm.runId, "result.json") then
         return
     end
     if arm.session ~= nil then

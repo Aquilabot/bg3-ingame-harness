@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BG3_TEST_PROTOCOL_VERSION,
+  parseBg3MenuReturnObservation,
   parseBg3TestClientReady,
   parseBg3TestModLoad,
   parseBg3TestResult,
@@ -119,6 +120,29 @@ describe("BG3 character-creation client readiness protocol", () => {
         { ...expected, mode: "character-creation" },
       ),
     ).toThrow("Client readiness runId does not match active run");
+  });
+});
+
+describe("BG3 menu return protocol", () => {
+  const observation = (overrides: Record<string, unknown> = {}) => JSON.stringify({
+    schemaVersion: 2, ...expected, status: "menu", observedAtEpochMs: 1500,
+    details: { gameState: "Menu", stateAgeMs: 900, armed: true }, ...overrides,
+  });
+
+  it("reads the stage it was asked for and its plain details", () => {
+    expect(parseBg3MenuReturnObservation(observation(), expected, "menu")).toEqual({
+      stage: "menu", observedAtEpochMs: 1500, details: { gameState: "Menu", stateAgeMs: 900, armed: true },
+    });
+  });
+
+  it.each([
+    [{ status: "creation" }, "wrong status"],
+    [{ details: undefined }, ""],
+    [{ details: { nested: {} } }, "invalid detail: nested"],
+    [{ runId: "run-stale" }, "runId does not match"],
+    [{ saveId: "unexpected" }, ""],
+  ])("refuses %j", (overrides, message) => {
+    expect(() => parseBg3MenuReturnObservation(observation(overrides), expected, "menu")).toThrow(message);
   });
 });
 

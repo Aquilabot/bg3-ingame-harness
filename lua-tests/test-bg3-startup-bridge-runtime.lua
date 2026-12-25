@@ -187,6 +187,7 @@ local function createEnvironment(runId, customize)
     local savedValues = {}
     local timers = {}
     local included = {}
+    local printed = {}
     local inputKeys = {}
     local inputEvents = {}
     local rawInputEvents = {}
@@ -196,6 +197,7 @@ local function createEnvironment(runId, customize)
     local epochMilliseconds = 2000
     local monotonicMilliseconds = 2000
     local switches = { SkipSplashScreen = false, CanAutoSave = true }
+    local gameState = "Menu"
     local globalSwitchesAvailable = true
     local modLoadOrder = {
         "28ac9ce2-2aba-8cda-b3b5-6e922f71b6b8",
@@ -276,9 +278,13 @@ local function createEnvironment(runId, customize)
             end
         },
         Utils = {
+            GetGameState = function()
+                return gameState
+            end,
             Include = function(mod, filePath)
                 table.insert(included, { mod = mod, path = filePath })
             end,
+            Print = function(message) table.insert(printed, message) end,
             GetGlobalSwitches = function()
                 if not globalSwitchesAvailable then
                     return nil
@@ -368,6 +374,9 @@ local function createEnvironment(runId, customize)
                 readyAtEpochMs = math.floor(epochMilliseconds / 1000) * 1000
             }
         end,
+        SetGameState = function(value)
+            gameState = value
+        end,
         SetModLoadOrder = function(value)
             modLoadOrder = value
         end,
@@ -379,6 +388,7 @@ local function createEnvironment(runId, customize)
         InputEvents = inputEvents,
         RawInputEvents = rawInputEvents,
         Switches = switches,
+        Printed = printed,
         SavedValue = function(fileName)
             return savedValues[runRoot .. "/" .. fileName]
         end
@@ -909,6 +919,153 @@ for index, value in ipairs({ "", "_Passive", "1Passive", "Passive-name", "Passiv
         end
     end)
     assert(not environment.Bridge.Armed and environment.TimerCount() == 0, "Invalid race passive armed input: " .. index)
+end
+-- Eight racial traits and one extra trait, in two native selectors.
+local function passiveGroups()
+    local eight = {}
+    for index = 1, 8 do eight[index] = "EX_Trait" .. index end
+    return { { capacity = 8, passiveIds = eight }, { capacity = 1, passiveIds = { "EX_Extra" } } }
+end
+for _, outcome in ipairs({ "match", "single-group", "order", "missing-command", "with-single", "orphan", "short", "duplicate", "same-capacity" }) do
+    local environment = createEnvironment("run-race-passive-groups-" .. outcome, function(selectedArm, selectedCommand)
+        for _, value in ipairs({ selectedArm, selectedCommand }) do
+            value.creationPlan.raceUuid, value.creationPlan.racePassiveGroups = ELF, passiveGroups()
+        end
+        local armGroups, commandGroups = selectedArm.creationPlan.racePassiveGroups, selectedCommand.creationPlan.racePassiveGroups
+        if outcome == "single-group" then armGroups[2], commandGroups[2] = nil, nil
+        elseif outcome == "order" then commandGroups[1].passiveIds[3] = "EX_Trait9"
+        elseif outcome == "missing-command" then selectedCommand.creationPlan.racePassiveGroups = nil
+        elseif outcome == "with-single" then
+            selectedArm.creationPlan.racePassiveId, selectedCommand.creationPlan.racePassiveId = PASSIVE, PASSIVE
+        elseif outcome == "orphan" then selectedArm.creationPlan.raceUuid, selectedCommand.creationPlan.raceUuid = nil, nil
+        elseif outcome == "short" then armGroups[1].passiveIds[8], commandGroups[1].passiveIds[8] = nil, nil
+        elseif outcome == "duplicate" then armGroups[2].passiveIds[1], commandGroups[2].passiveIds[1] = "EX_Trait1", "EX_Trait1"
+        elseif outcome == "same-capacity" then armGroups[2].capacity, commandGroups[2].capacity = 8, 8 end
+    end)
+    assert(environment.Bridge.Armed == (outcome == "match" or outcome == "single-group"),
+        "Race passive groups were not bound exactly: " .. outcome)
+end
+-- Menu return probe. Each environment is one client Lua state; files carries the evidence between them.
+local function menuReturnEnvironment(runId, prepare)
+    return createEnvironment(runId, function(selectedArm, selectedCommand, files, parsed)
+        selectedArm.menuReturnProbe = true
+        selectedArm.savePolicy, selectedCommand.savePolicy = "discard-campaign", "discard-campaign"
+        local root = "BG3InGameHarness/TestHarness/runs/" .. runId
+        local function put(fileName, status)
+            files[root .. "/" .. fileName] = fileName
+            parsed[fileName] = { schemaVersion = 2, runId = runId, scenarioId = selectedArm.scenarioId, status = status }
+        end
+        -- The finished campaign left its ready marker, which stops the ordinary startup flow.
+        put("client-ready.json", "ready")
+        parsed["client-ready.json"].readyAtEpochMs = 1000
+        put("menu-return-request.json", "requested")
+        prepare(selectedArm, selectedCommand, put, parsed)
+    end)
+end
+
+do
+    local environment = menuReturnEnvironment("run-menu-return", function() end)
+    local started, confirmed = 0, 0
+    environment.RunNextTimer()
+    assert(environment.SavedValue("menu-return-menu.json") == nil and environment.SavedValue("startup-closed.json") == nil,
+        "The probe reported a menu that is not there or ran the startup flow")
+    environment.SetRoot(officialMainMenuRoot(visualWithContext(dataContext("gui::DCMainMenu", {
+        StartGameCommand = commandProperty(function()
+            started = started + 1
+            assert(environment.SavedValue("menu-return-menu.json") ~= nil, "The second campaign started before its evidence")
+        end)
+    }))))
+    environment.SetGameState("LoadMenu")
+    environment.RunNextTimer()
+    assert(started == 0, "The probe walked the menu during a teardown state")
+    environment.SetGameState("Menu")
+    environment.RunNextTimer(); environment.RunNextTimer()
+    local menu = environment.SavedValue("menu-return-menu.json")
+    assert(started == 1 and menu.status == "menu" and menu.details.gameState == "Menu" and menu.details.loadedMods == 5
+        and menu.runId == "run-menu-return" and environment.Switches.CanAutoSave == false, "The menu evidence is wrong")
+    local preset = dataContext("gui::DifficultyPreset")
+    environment.SetRoot(officialMainMenuRoot(visualWithContext(dataContext("gui::DCDMSettings", {
+        Presets = { preset }, PresetSelectedIndex = 0,
+        StartNewGame = commandProperty(function(parameter) assert(parameter == preset); confirmed = confirmed + 1 end)
+    }))))
+    environment.RunNextTimer(); environment.RunNextTimer()
+    assert(confirmed == 1 and environment.SavedValue("menu-return-creation.json") == nil)
+    -- Loading videos run without a UI state machine: input only, one per interval.
+    environment.SetGameState("PrepareRunning"); environment.SetEpochMilliseconds(4000)
+    environment.RunNextTimer(); environment.RunNextTimer()
+    assert(#environment.InputEvents == 1 and #environment.RawInputEvents == 2, "The loading video was not skipped once")
+    assert(#environment.InputKeys == 0, "The probe used the title key")
+end
+
+do
+    -- The second creation session is another Lua state: the written menu evidence lets it finish the probe.
+    local environment = menuReturnEnvironment("run-menu-return-creation", function(_, _, put)
+        put("menu-return-menu.json", "menu")
+    end)
+    environment.SetGameState("Running")
+    local deferred = {}
+    Ext.UI.Defer = function(callback) deferred[#deferred + 1] = callback end
+    environment.SetRoot(visualWithContext(dataContext("gui::DCCharacterCreation")))
+    environment.RunNextTimer()
+    assert(environment.SavedValue("menu-return-creation.json") == nil and #deferred == 1,
+        "SE v33 must read the creation page inside the UI update")
+    deferred[1]()
+    assert(environment.SavedValue("menu-return-creation.json").status == "creation", "The creation evidence is missing")
+    environment.RunNextTimer()
+    assert(environment.TimerCount() == 0, "The finished probe kept polling")
+end
+
+do
+    local environment = menuReturnEnvironment("run-menu-return-no-menu", function() end)
+    environment.SetGameState("Running")
+    environment.SetRoot(visualWithContext(dataContext("gui::DCCharacterCreation")))
+    environment.RunNextTimer()
+    assert(environment.SavedValue("menu-return-creation.json") == nil, "A creation page counted without the menu before it")
+    environment.Switches.CanAutoSave = true
+    environment.RunNextTimer()
+    assert(environment.SavedValue("menu-return-error.json").details.code == "autosave-guard-lost"
+        and environment.TimerCount() == 0, "The probe went on after losing the autosave guard")
+end
+
+-- Without the flag, with a saving policy or with another run's request, the bridge keeps its ordinary flow.
+for _, case in ipairs({ "no-flag", "saving-policy", "foreign-request" }) do
+    local environment = menuReturnEnvironment("run-menu-return-" .. case, function(selectedArm, selectedCommand, _, parsed)
+        if case == "no-flag" then selectedArm.menuReturnProbe = nil
+        elseif case == "saving-policy" then
+            selectedArm.savePolicy, selectedCommand.savePolicy = "create-test-fixture", "create-test-fixture"
+        else parsed["menu-return-request.json"].runId = "run-other" end
+    end)
+    environment.RunNextTimer()
+    assert(environment.SavedValue("startup-closed.json") ~= nil and environment.TimerCount() == 0,
+        "The probe replaced the startup flow: " .. case)
+end
+
+-- A campaign session returns to a menu whose Lua state finds the next arm and command, and that state starts like a
+-- launch: it closes the autosave switch first, whatever the engine left there, and then opens the next campaign.
+do
+    local environment = createEnvironment("run-session-2", function(selectedArm, selectedCommand, files, parsed)
+        selectedArm.savePolicy, selectedCommand.savePolicy = "discard-campaign", "discard-campaign"
+        selectedArm.session = { sessionId = "session-run-session-1", position = 2, launchRunId = "run-session-1",
+            previousRunId = "run-session-1" }
+        -- What a finished run would have left if its channel were still there. None of it belongs to this run.
+        for _, name in ipairs({ "client-ready.json", "result.json", "menu-return-request.json", "client-progress.json" }) do
+            local path = "BG3InGameHarness/TestHarness/runs/run-session-1/" .. name
+            files[path] = path
+            parsed[path] = { schemaVersion = 2, runId = "run-session-1", scenarioId = selectedArm.scenarioId,
+                status = "ready", readyAtEpochMs = 1000, phase = "avatar-background" }
+        end
+    end)
+    assert(environment.Switches.CanAutoSave == false and environment.SavedValue("autosave-guard.json").runId == "run-session-2",
+        "The next campaign reached the menu without its own autosave guard")
+    assert(#environment.Printed == 1 and environment.Printed[1]:find("CanAutoSave was true when position 2", 1, true), "The inherited switch was not logged")
+    local started = 0
+    environment.SetGameState("Menu")
+    environment.SetRoot(officialMainMenuRoot(visualWithContext(dataContext("gui::DCMainMenu", {
+        StartGameCommand = commandProperty(function() started = started + 1 end)
+    }))))
+    environment.RunNextTimer(); environment.RunNextTimer()
+    assert(started == 1 and environment.SavedValue("client-progress.json").phase == "difficulty"
+        and environment.SavedValue("menu-return-menu.json") == nil, "The returned menu did not start the next campaign once")
 end
 print("BG3 builtin startup bridge runtime tests passed")
 

@@ -32,7 +32,14 @@ export type Bg3CharacterCreationPlan = {
   raceUuid?: string;
   subRaceUuid?: string;
   racePassiveId?: string;
+  /** Racial selectors that take several passives: each group matches one native selector by its capacity. */
+  racePassiveGroups?: readonly Bg3RacePassiveGroup[];
 };
+
+export interface Bg3RacePassiveGroup {
+  capacity: number;
+  passiveIds: readonly string[];
+}
 
 export interface Bg3RuntimeFixture {
   id: string;
@@ -140,6 +147,28 @@ export interface Bg3TestScenarioCatalog {
 export function isValidBg3RacePassiveId(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= 150 &&
     /^[A-Za-z]/.test(value) && !/[^A-Za-z0-9_]/.test(value);
+}
+
+// At most two native selectors per plan, told apart by capacity; every id names a passive
+// the selector must hold once, and the group is filled completely.
+export function isValidBg3RacePassiveGroups(value: unknown): value is readonly Bg3RacePassiveGroup[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 2) return false;
+  const capacities = new Set<number>();
+  const ids = new Set<string>();
+  for (const group of value) {
+    if (typeof group !== "object" || group === null || Array.isArray(group)) return false;
+    if (Object.keys(group).some((key) => key !== "capacity" && key !== "passiveIds")) return false;
+    const { capacity, passiveIds } = group as { capacity: unknown; passiveIds: unknown };
+    if (typeof capacity !== "number" || !Number.isInteger(capacity) || capacity < 1 || capacity > 9) return false;
+    if (capacities.has(capacity)) return false;
+    capacities.add(capacity);
+    if (!Array.isArray(passiveIds) || passiveIds.length !== capacity) return false;
+    for (const id of passiveIds) {
+      if (!isValidBg3RacePassiveId(id) || ids.has(id)) return false;
+      ids.add(id);
+    }
+  }
+  return true;
 }
 
 const UUID_PATTERN =
@@ -280,7 +309,9 @@ function validateScenario(
     (plan.subRaceUuid !== undefined &&
       (plan.raceUuid === undefined || !UUID_PATTERN.test(plan.subRaceUuid))) ||
     (plan.racePassiveId !== undefined &&
-      (plan.raceUuid === undefined || !isValidBg3RacePassiveId(plan.racePassiveId)))
+      (plan.raceUuid === undefined || !isValidBg3RacePassiveId(plan.racePassiveId))) ||
+    (plan.racePassiveGroups !== undefined &&
+      (plan.raceUuid === undefined || plan.racePassiveId !== undefined || !isValidBg3RacePassiveGroups(plan.racePassiveGroups)))
   ) {
     throw new Error(`Scenario ${scenario.id} has an invalid creation plan`);
   }
@@ -305,6 +336,20 @@ function freezeRequiredMods(requiredMods: Bg3RequiredMods): Bg3RequiredMods {
     present: Object.freeze(requiredMods.present.map((mod) =>
       Object.freeze({ ...mod })
     )),
+  });
+}
+
+function freezeCreationPlan(plan: Bg3CharacterCreationPlan): Bg3CharacterCreationPlan {
+  const { racePassiveGroups, ...fields } = plan;
+  if (racePassiveGroups === undefined) return Object.freeze({ ...fields });
+  return Object.freeze({
+    ...fields,
+    // Keep every key the definition gave so validation still rejects an unknown one.
+    racePassiveGroups: Array.isArray(racePassiveGroups)
+      ? Object.freeze(racePassiveGroups.map((group) => typeof group === "object" && group !== null
+        ? Object.freeze({ ...group, passiveIds: Array.isArray(group.passiveIds) ? Object.freeze([...group.passiveIds]) : group.passiveIds })
+        : group))
+      : racePassiveGroups,
   });
 }
 
@@ -429,7 +474,7 @@ export function createBg3TestScenarioCatalog(
         requiredAssertionIds,
         launch: Object.freeze({
           kind: "character-creation",
-          creationPlan: Object.freeze({ ...candidate.launch.creationPlan }),
+          creationPlan: freezeCreationPlan(candidate.launch.creationPlan),
         }),
         ...(candidate.pointer === undefined ? {} : { pointer: freezePointer(candidate.pointer) }),
       });

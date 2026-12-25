@@ -22,9 +22,11 @@ interface Bg3TestWireTargetBase {
 }
 
 /**
- * Places a runtime arm inside a session: one BG3 launch that runs several
- * scenarios, reloading the fixture save in game before each one after the
- * first. Position 1 is the launch run and owns every piece of shared state.
+ * Places an arm inside a session: one BG3 launch that runs several scenarios
+ * that never save. Before each one after the first, the game goes back to the
+ * session start by itself: a runtime session reloads its fixture save, and a
+ * campaign session returns to the main menu and starts another new campaign.
+ * Position 1 is the launch run and owns every piece of shared state.
  */
 export interface Bg3TestSessionTarget {
   sessionId: string;
@@ -32,10 +34,23 @@ export interface Bg3TestSessionTarget {
   launchRunId: string;
   /** The run this one follows. Absent only at position 1. */
   previousRunId?: string;
+  /**
+   * Only on runtime arms: the server keeps a baseline of the world it loaded, so
+   * that a later run may go on in it. Without it the server never answers a reuse.
+   */
+  reuseWorld?: true;
 }
 
 /** A session never holds more runs than this; the server refuses larger positions. */
 export const BG3_SESSION_MAX_POSITION = 256;
+
+/**
+ * Scenarios that may run on one load of the fixture save. The baseline compares
+ * what the harness can read; each scenario also leaves what it cannot, such as
+ * Osiris goals, stale handles and dead listeners. Ten keeps about 90 % of the
+ * reload time saved and bounds how long such a remainder can live.
+ */
+export const BG3_MAX_SCENARIOS_PER_LOAD = 10;
 
 type Bg3TestWireTarget =
   | {
@@ -54,13 +69,39 @@ type Bg3TestWireTarget =
 
 export type Bg3TestCommand = Bg3TestWireTargetBase & Bg3TestWireTarget;
 export type Bg3TestArm = Bg3TestWireTargetBase & Bg3TestWireTarget & {
-  /** Only on runtime arms that never save. */
+  /** Only on arms that never save: runtime, or a discarded campaign. */
   session?: Bg3TestSessionTarget;
+  /** Only on discarded campaigns: after the result, the runner may ask for a return to the main menu. */
+  menuReturnProbe?: true;
 };
+
+/** Written by the runner after the result of a menu return probe run. */
+export interface Bg3MenuReturnRequest {
+  schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
+  runId: string;
+  scenarioId: string;
+  status: "requested";
+  requestedAtEpochMs: number;
+}
+
+/**
+ * What the game proves, in order: the confirmation about to be accepted in the finished campaign, the main menu
+ * seen by a new Lua state, and the creation screen of a second new campaign in the same process.
+ */
+export const BG3_MENU_RETURN_STAGES = ["confirming", "menu", "creation"] as const;
+export type Bg3MenuReturnStage = (typeof BG3_MENU_RETURN_STAGES)[number];
+
+export interface Bg3MenuReturnObservation {
+  stage: Bg3MenuReturnStage | "error";
+  observedAtEpochMs: number;
+  details: Record<string, string | number | boolean>;
+}
 
 /**
  * Written by the runner in the next run's channel once that run is armed. The
- * server Lua state of the previous run answers it by reloading the fixture.
+ * previous run answers it by going back to the session start: its server Lua
+ * state reloads the fixture, or its client Lua state leaves the discarded
+ * campaign for the main menu. There saveId is the new campaign id, never a save.
  */
 export interface Bg3SessionReloadRequest {
   schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
@@ -72,7 +113,7 @@ export interface Bg3SessionReloadRequest {
   requestedAtEpochMs: number;
 }
 
-/** Written by the previous run's server state right before it calls the reload. */
+/** Written by the previous run right before it reloads the fixture or accepts the return to the menu. */
 export interface Bg3SessionReloadAck {
   schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
   runId: string;
@@ -82,6 +123,31 @@ export interface Bg3SessionReloadAck {
   saveId: string;
   status: "reloading";
   acknowledgedAtEpochMs: number;
+}
+
+/** Written instead of a reload request when the previous run may have left the loaded world as it was. */
+export type Bg3SessionReuseRequest = Bg3SessionReloadRequest;
+
+/**
+ * Written by the server Lua state that ran the previous scenario, after it
+ * compared the world with the baseline of its load. It may first undo what the
+ * scenarios left, and names it in "restored". A refusal names what differs and
+ * is never an error: the runner then asks for the reload.
+ */
+export interface Bg3SessionReuseAnswer {
+  schemaVersion: typeof BG3_TEST_PROTOCOL_VERSION;
+  runId: string;
+  scenarioId: string;
+  sessionId: string;
+  previousRunId: string;
+  saveId: string;
+  status: "reused" | "refused";
+  /** Scenarios that already ran on this load, as the server counted them. */
+  scenariosSinceLoad: number;
+  difference?: string;
+  /** What the server undid before its last comparison, also when it still refused. */
+  restored?: string;
+  answeredAtEpochMs: number;
 }
 
 export interface Bg3SessionReloadError {
@@ -845,14 +911,17 @@ export function parseBg3TestResult(
 const SAFE_SESSION_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 /**
- * Checks the session block of an arm against the arm itself. A session is
- * runtime only, never saves, and chains each position to the one before it.
+ * Checks the session block of an arm against the arm itself. A session never
+ * saves, and chains each position to the one before it.
  */
 export function validateBg3SessionTarget(arm: Bg3TestArm): void {
   const session = arm.session;
   if (session === undefined) return;
-  if (arm.mode !== "runtime" || arm.savePolicy !== "never") {
-    throw new Error("Only runtime arms that never save can join a session");
+  if ((arm.savePolicy !== "never" && arm.savePolicy !== "discard-campaign") || arm.menuReturnProbe !== undefined) {
+    throw new Error("Only arms that never save can join a session");
+  }
+  if (session.reuseWorld !== undefined && (session.reuseWorld !== true || arm.mode !== "runtime")) {
+    throw new Error("Only runtime arms can reuse a loaded world");
   }
   if (
     !SAFE_SESSION_IDENTIFIER_PATTERN.test(session.sessionId) ||
@@ -877,6 +946,28 @@ export function validateBg3SessionTarget(arm: Bg3TestArm): void {
   ) {
     throw new Error("A later session run must follow another run of its launch");
   }
+}
+
+export function parseBg3MenuReturnObservation(
+  raw: string,
+  expected: ExpectedRunMessage,
+  stage: Bg3MenuReturnStage | "error",
+): Bg3MenuReturnObservation {
+  const label = `Menu return ${stage} observation`;
+  const value = parseStrictArtifact(raw, expected, label, [
+    "schemaVersion", "runId", "scenarioId", "status", "observedAtEpochMs", "details",
+  ]);
+  if (value.status !== stage || !isRecord(value.details)) {
+    throw new Bg3TestProtocolError(`${label} has a wrong status or no details`);
+  }
+  const details: Bg3MenuReturnObservation["details"] = {};
+  for (const [key, detail] of Object.entries(value.details)) {
+    if (typeof detail !== "string" && typeof detail !== "number" && typeof detail !== "boolean") {
+      throw new Bg3TestProtocolError(`${label} has an invalid detail: ${key}`);
+    }
+    details[key] = detail;
+  }
+  return { stage, observedAtEpochMs: requireArtifactTimestamp(value, "observedAtEpochMs", label, expected), details };
 }
 
 export function parseBg3SessionReloadAck(
@@ -923,6 +1014,63 @@ export function parseBg3SessionReloadAck(
       expected,
     ),
   };
+}
+
+export function parseBg3SessionReuseAnswer(
+  raw: string,
+  expected: ExpectedRunMessage & {
+    sessionId: string;
+    previousRunId: string;
+    saveId: string;
+    scenariosSinceLoad: number;
+  },
+): Bg3SessionReuseAnswer {
+  const label = "World reuse answer";
+  const value = parseStrictArtifact(raw, expected, label, [
+    "schemaVersion",
+    "runId",
+    "scenarioId",
+    "sessionId",
+    "previousRunId",
+    "saveId",
+    "status",
+    "scenariosSinceLoad",
+    "difference",
+    "restored",
+    "answeredAtEpochMs",
+  ]);
+  if (value.status !== "reused" && value.status !== "refused") {
+    throw new Bg3TestProtocolError(`${label} status must be reused or refused`);
+  }
+  if (
+    value.sessionId !== expected.sessionId ||
+    value.previousRunId !== expected.previousRunId ||
+    value.saveId !== expected.saveId
+  ) {
+    throw new Bg3TestProtocolError(`${label} does not match the armed session run`);
+  }
+  if (value.scenariosSinceLoad !== expected.scenariosSinceLoad) {
+    throw new Bg3TestProtocolError(
+      `${label} counts ${String(value.scenariosSinceLoad)} scenarios since the load; expected ${expected.scenariosSinceLoad}`,
+    );
+  }
+  if ((value.status === "refused") !== (value.difference !== undefined)) {
+    throw new Bg3TestProtocolError(`${label} names a difference only when it refuses`);
+  }
+  const answer = {
+    schemaVersion: BG3_TEST_PROTOCOL_VERSION,
+    runId: expected.runId,
+    scenarioId: expected.scenarioId,
+    sessionId: expected.sessionId,
+    previousRunId: expected.previousRunId,
+    saveId: expected.saveId,
+    scenariosSinceLoad: expected.scenariosSinceLoad,
+    ...(value.restored === undefined ? {} : { restored: requireString(value, "restored", 1_000) }),
+    answeredAtEpochMs: requireArtifactTimestamp(value, "answeredAtEpochMs", label, expected),
+  } as const;
+  return value.status === "reused"
+    ? { ...answer, status: "reused" }
+    : { ...answer, status: "refused", difference: requireString(value, "difference", 1_000) };
 }
 
 export function parseBg3SessionReloadError(

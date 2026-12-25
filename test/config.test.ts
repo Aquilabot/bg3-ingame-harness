@@ -67,6 +67,22 @@ describe("harness config", () => {
       .toThrow("steamApiLibrary must be a string");
   });
 
+  it("reads the race passive groups of a creation plan and refuses unknown fields in them", () => {
+    const withGroups = (racePassiveGroups: unknown) => parseHarnessConfig(minimal({ scenarios: [{
+      id: "example.traits", ownerModUuid: harnessMod.uuid, savePolicy: "discard-campaign", timeoutMs: 600_000,
+      requiredMods: { ordered: [harnessMod], present: [] }, requiredAssertionIds: ["traits"],
+      launch: { kind: "character-creation", creationPlan: {
+        kind: "background", backgroundUuid: "56c19b4a-f7b7-4aba-ba1f-0ade44a98560", backgroundName: "Example Background",
+        requiredTransitionModUuid: harnessMod.uuid, raceUuid: "ce4b7923-bcdd-495c-b2e5-3810bf6dd9b5", racePassiveGroups,
+      } },
+    }] }), "/work").catalog.scenarios[0]?.launch;
+    expect(withGroups([{ capacity: 2, passiveIds: ["EX_A", "EX_B"] }])).toMatchObject({
+      creationPlan: { racePassiveGroups: [{ capacity: 2, passiveIds: ["EX_A", "EX_B"] }] },
+    });
+    expect(() => withGroups([{ capacity: "2", passiveIds: ["EX_A", "EX_B"] }])).toThrow("capacity must be a number");
+    expect(() => withGroups([{ capacity: 1, passiveIds: ["EX_A"], order: 1 }])).toThrow("racePassiveGroups[0]");
+  });
+
   it("keeps mod entries and compiles diagnostic patterns", () => {
     const config = parseHarnessConfig(minimal({
       mods: testModSettingsEntries,

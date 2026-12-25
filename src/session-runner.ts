@@ -1,16 +1,24 @@
 import { readFile } from "node:fs/promises";
+import {
+  BG3_CAMPAIGN_CLIENT_NOT_READY,
+  BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS,
+  bg3CampaignNeverStarted,
+} from "./campaign-start.js";
 import { describeBg3TestError } from "./errors.js";
+import { launchRunTimeoutMs } from "./runtime-budget.js";
 import {
   Bg3TestInterruptedError,
   Bg3TestTimeoutError,
   Bg3UnsafeStateError,
   type Bg3SessionRecord,
+  type Bg3SessionReuse,
   type Bg3SessionRunStatus,
   type Bg3TestDisplayMode,
   type Bg3TestPlatform,
   type LaunchedGame,
 } from "./platform.js";
 import {
+  BG3_MAX_SCENARIOS_PER_LOAD,
   BG3_SESSION_MAX_POSITION,
   BG3_TEST_PROTOCOL_VERSION,
   Bg3TestProtocolError,
@@ -18,21 +26,29 @@ import {
   type Bg3TestCommand,
 } from "./protocol.js";
 import {
+  Bg3FinalizationError,
   bg3DisplayFromArguments,
   interruptionMessage,
   reportBg3Result,
   runBg3Test,
   wireTarget,
 } from "./runner.js";
+import { bg3SessionKey, bg3SessionStart, type Bg3SessionStart } from "./session.js";
 import type {
-  Bg3RuntimeFixture,
   Bg3TestScenario,
   Bg3TestScenarioCatalog,
 } from "./scenario-catalog.js";
 
 const MOD_LOAD_TIMEOUT_MS = 120_000;
-// An in-game reload of the fixture took about 40 s on the author's machine.
+// An in-game reload of the fixture took about 40 s on the author's machine, and a return to the main menu 9.5 s.
 const RELOAD_TIMEOUT_MS = 240_000;
+// The game answers within the 5 s it gives a world to settle; the platform stops waiting after 30 s.
+const REUSE_TIMEOUT_MS = 60_000;
+// Save loads in one BG3 process, the launch included, or campaigns created in it. Twenty is what the measured
+// sessions reached: none died of its position, the 19th reload took as long as the first, and the process grew
+// by 20 to 40 MB with each load, from 3.5 to about 4 GB. A scenario on a reused world loads nothing, so it is not counted.
+// Campaigns keep the same limit. A return to the menu saves about 52 s over a launch, and a failed start costs
+// about 100 s, so a lower limit would pay only if one start in two failed after a given position.
 const DEFAULT_MAX_SESSION_RUNS = 20;
 const MAX_SCENARIOS = 1_024;
 const VALUE_FLAGS = new Set([
@@ -41,13 +57,25 @@ const VALUE_FLAGS = new Set([
   "--display",
   "--max-session-runs",
 ]);
-const BOOLEAN_FLAGS = new Set(["--continue-after-fail", "--relaunch-after-crash"]);
+const BOOLEAN_FLAGS = new Set([
+  "--continue-after-fail",
+  "--relaunch-after-crash",
+  "--campaign-sessions",
+  "--reuse-world",
+]);
+// A campaign that did not start is no verdict, so its scenario goes once more, in a new launch.
+const MAX_CAMPAIGN_STARTS = 2;
+// In a row, without one scenario that reached its own verdict in between.
 const MAX_RELAUNCHES = 3;
+// Single launches that die one after another point at the machine, not at a scenario.
+const MAX_CONSECUTIVE_SINGLE_CRASHES = 3;
 
 // Error codes the harness itself writes when the run, its cleanup or the
 // protocol around it went wrong. After one of them the world, the Lua state or
 // the reload handshake cannot be trusted, so the session never continues. Any
-// other error code was raised by the scenario after its cleanup completed.
+// other error code was raised by the scenario after its cleanup completed. A
+// cleanup that failed is not here: it leaves actors in a world that the next
+// position replaces by reloading the fixed save or starting another campaign.
 const UNSAFE_RESULT_CODES = new Set([
   "autosave-guard-lost",
   "autosave-guard-missing",
@@ -68,8 +96,6 @@ const UNSAFE_RESULT_CODES = new Set([
   "reload-call-failed",
   "run-active",
   "save-intent-poll-failed",
-  "scenario-cleanup-barrier-error",
-  "scenario-cleanup-error",
   "scenario-mode-mismatch",
   "scenario-save-policy-denied",
   "scenario-save-policy-mismatch",
@@ -101,18 +127,24 @@ interface Entry {
   status?: Bg3SessionRunStatus;
   runId?: string;
   errorCode?: string;
+  /** Campaigns of this scenario that never started. */
+  failedStarts?: number;
 }
-
-type RuntimeScenario = Extract<Bg3TestScenario, { savePolicy: "never" }>;
 
 type Unit =
   | { kind: "single"; entry: Entry }
-  | { kind: "session"; fixture: Bg3RuntimeFixture; entries: Entry[] };
+  | { kind: "session"; start: Bg3SessionStart; entries: Entry[] };
 
 interface UnitOutcome {
-  /** Stop the batch: a scenario did not pass, the run was interrupted or shared state may be unsafe. */
+  /** The scenario did not pass; the batch stops unless a flag asks it to go on. */
   stop: boolean;
   interrupted: boolean;
+  /** The launch died, for example BG3 exited, and its own finalization still completed. */
+  crashed: boolean;
+  /** The saves or the shared state may not be restored: the batch never continues. */
+  unsafe: boolean;
+  /** Its campaign did not start and the scenario may go once more. */
+  repeat?: boolean;
 }
 
 interface SessionOutcome {
@@ -120,8 +152,50 @@ interface SessionOutcome {
   interrupted: boolean;
   /** BG3 or the saves left the expected state, or shared state may not be restored. */
   unsafe: boolean;
-  /** Entries that never got a command, in order. */
+  /** Entries without a verdict, in order: they never got a command, or did not pass on a reused world. */
   remaining: Entry[];
+}
+
+/** One position of a session that got its command. A scenario has a second one after a retry. */
+interface Attempt {
+  readonly scenarioId: string;
+  readonly runId: string;
+  /** Scenarios that had run on the load, when this one went on in its world. */
+  readonly scenariosSinceLoad?: number;
+  /** What the game undid in that world first. */
+  readonly restored?: string;
+  status?: Bg3SessionRunStatus;
+  errorCode?: string;
+  retried?: boolean;
+}
+
+/** The session used the loads or positions it may; the scenarios left need another launch, not a relaunch. */
+const POSITIONS_USED = "max-session-runs";
+
+/** The world in which a counted result was taken. */
+function describeWorld(attempt: Attempt, campaign: boolean): string {
+  if (campaign) return "new campaign";
+  if (attempt.scenariosSinceLoad === undefined) return "fresh load";
+  return `reused after ${attempt.scenariosSinceLoad} since the load${
+    attempt.restored === undefined ? "" : `, restored ${attempt.restored}`}`;
+}
+
+class CampaignNotReadyError extends Error {
+  override readonly name = "CampaignNotReadyError";
+}
+
+/** Counts a campaign that never started. Returns whether its scenario goes again; otherwise its run is an error. */
+function repeatsFailedStart(entry: Entry, errorCode: string, platform: Bg3TestPlatform): boolean {
+  entry.failedStarts = (entry.failedStarts ?? 0) + 1;
+  if (entry.failedStarts < MAX_CAMPAIGN_STARTS) {
+    delete entry.runId;
+    platform.writeOutput(`RETRY ${entry.scenario.id}: its campaign never started (${errorCode}); the scenario was not judged and may go once more in another launch`);
+    return true;
+  }
+  entry.status = "error";
+  entry.errorCode = errorCode;
+  platform.writeOutput(`ERROR ${errorCode}: the campaign of ${entry.scenario.id} did not start in ${entry.failedStarts} launches; the scenario was not judged`);
+  return false;
 }
 
 class Bg3SessionUsageError extends Error {
@@ -147,6 +221,8 @@ function parseSessionFlags(arguments_: readonly string[]): {
   maxSessionRuns: number;
   continueAfterFail: boolean;
   relaunchAfterCrash: boolean;
+  campaignSessions: boolean;
+  reuseWorld: boolean;
 } {
   const values = new Map<string, string>();
   const switches = new Set<string>();
@@ -212,6 +288,8 @@ function parseSessionFlags(arguments_: readonly string[]): {
     maxSessionRuns,
     continueAfterFail: switches.has("--continue-after-fail"),
     relaunchAfterCrash: switches.has("--relaunch-after-crash"),
+    campaignSessions: switches.has("--campaign-sessions"),
+    reuseWorld: switches.has("--reuse-world"),
   };
 }
 
@@ -222,42 +300,41 @@ function splitIds(text: string, separator: RegExp): string[] {
     .filter((id) => id !== "");
 }
 
-/** Two runtime scenarios share a launch only when this key is equal. */
-function fixtureKey(fixture: Bg3RuntimeFixture): string {
-  const ordered = fixture.requiredMods.ordered.map((mod) => mod.uuid.toLowerCase()).join(",");
-  const present = fixture.requiredMods.present.map((mod) => mod.uuid.toLowerCase()).sort().join(",");
-  return [fixture.id, fixture.saveId, fixture.expectedLsvSha256, ordered, present].join("\u0000");
-}
-
 /**
- * Runtime scenarios that never save and need no native pointer are grouped by
- * fixture identity, in order of first appearance, and split into sessions of at
- * most maxSessionRuns. Character-creation and pointer scenarios keep one launch
- * each through the single-scenario path.
+ * Scenarios with a session start and no native pointer are grouped by session
+ * key, in order of first appearance, and split into sessions of at most
+ * maxSessionRuns. Fixture sessions that reuse worlds are not split: only the
+ * run tells how many loads they need. Every other scenario keeps its own launch
+ * through the single-scenario path, and so does every campaign unless
+ * campaignSessions asks for them to share one.
  */
 export function planBg3SessionUnits(
   scenarios: readonly Bg3TestScenario[],
   maxSessionRuns: number,
+  campaignSessions = false,
+  reuseWorld = false,
 ): Unit[] {
   const units: Unit[] = [];
   const open = new Map<string, Extract<Unit, { kind: "session" }>>();
   for (const scenario of scenarios) {
     const entry: Entry = { scenario };
+    const start = bg3SessionStart(scenario);
+    const key = bg3SessionKey(scenario);
     if (
-      scenario.launch.kind !== "runtime" ||
-      scenario.savePolicy !== "never" ||
+      start === undefined ||
+      key === undefined ||
+      (start.kind === "new-campaign" && !campaignSessions) ||
       scenario.pointer !== undefined
     ) {
       units.push({ kind: "single", entry });
       continue;
     }
-    const key = fixtureKey(scenario.launch.fixture);
     const existing = open.get(key);
-    if (existing !== undefined && existing.entries.length < maxSessionRuns) {
+    if (existing !== undefined && ((reuseWorld && start.kind === "fixture") || existing.entries.length < maxSessionRuns)) {
       existing.entries.push(entry);
       continue;
     }
-    const unit = { kind: "session" as const, fixture: scenario.launch.fixture, entries: [entry] };
+    const unit = { kind: "session" as const, start, entries: [entry] };
     open.set(key, unit);
     units.push(unit);
   }
@@ -266,14 +343,6 @@ export function planBg3SessionUnits(
 
 function unitEntries(unit: Unit): Entry[] {
   return unit.kind === "single" ? [unit.entry] : unit.entries;
-}
-
-function runtimeScenario(entry: Entry): RuntimeScenario {
-  const scenario = entry.scenario;
-  if (scenario.launch.kind !== "runtime" || scenario.savePolicy !== "never") {
-    throw new Error(`Scenario ${scenario.id} cannot join a runtime session`);
-  }
-  return scenario as RuntimeScenario;
 }
 
 async function runSingle(
@@ -285,6 +354,7 @@ async function runSingle(
 ): Promise<UnitOutcome> {
   platform.writeOutput(`SINGLE ${entry.scenario.id}`);
   let exitCode: number;
+  let failedStart: string | undefined;
   try {
     exitCode = await runBg3Test(
       [
@@ -295,40 +365,59 @@ async function runSingle(
       platform,
       catalog,
       signal,
+      (errorCode) => { failedStart = errorCode; },
     );
   } catch (error) {
     platform.writeOutput(`ERROR runtime: ${describeBg3TestError(error)}`);
+    // runBg3Test rethrows the bare launch error only when it closed the game,
+    // archived the run and released the shared state; any finalization error
+    // arrives as a Bg3FinalizationError.
+    const unsafe = error instanceof Bg3UnsafeStateError || error instanceof Bg3FinalizationError;
     entry.status = "error";
-    entry.errorCode = "runtime";
-    return { stop: true, interrupted: false };
+    entry.errorCode = unsafe ? "unsafe-state" : "runtime";
+    return { stop: true, interrupted: false, crashed: !unsafe, unsafe };
   }
   if (exitCode === 0) {
     entry.status = "passed";
-    return { stop: false, interrupted: false };
+    return { stop: false, interrupted: false, crashed: false, unsafe: false };
+  }
+  if (failedStart !== undefined && exitCode !== 130) {
+    const repeat = repeatsFailedStart(entry, failedStart, platform);
+    return { stop: true, interrupted: false, crashed: true, unsafe: false, repeat };
   }
   entry.status = exitCode === 130 ? "error" : "failed";
   if (exitCode === 130) entry.errorCode = "interrupted";
-  return { stop: true, interrupted: exitCode === 130 };
+  return { stop: true, interrupted: exitCode === 130, crashed: false, unsafe: false };
 }
 
 async function runSession(
   entries: readonly Entry[],
-  fixture: Bg3RuntimeFixture,
+  start: Bg3SessionStart,
   display: Bg3TestDisplayMode,
   platform: Bg3TestPlatform,
   signal: AbortSignal | undefined,
   continueAfterFail: boolean,
+  maxSessionRuns: number,
+  reuseWorlds: boolean,
 ): Promise<SessionOutcome> {
+  const campaign = start.kind === "new-campaign";
+  const reuseWorld = reuseWorlds && !campaign;
   if (
     platform.releaseSessionRun === undefined ||
     platform.armSessionRun === undefined ||
-    platform.waitForSessionReload === undefined
+    platform.waitForSessionReload === undefined ||
+    (campaign && platform.waitForClientReady === undefined) ||
+    (reuseWorld && platform.waitForSessionReuse === undefined)
   ) {
     throw new Error("BG3 platform cannot run session batches");
   }
   const releaseSessionRun = platform.releaseSessionRun.bind(platform);
   const armSessionRun = platform.armSessionRun.bind(platform);
   const waitForSessionReload = platform.waitForSessionReload.bind(platform);
+  const waitForSessionReuse = async (runId: string, timeoutMs: number): Promise<Bg3SessionReuse> => {
+    if (platform.waitForSessionReuse === undefined) throw new Error("BG3 platform cannot reuse a loaded world");
+    return platform.waitForSessionReuse(runId, timeoutMs);
+  };
   const startedAt = platform.now();
   let launched: LaunchedGame | undefined;
   let sessionId: string | undefined;
@@ -340,17 +429,43 @@ async function runSession(
   let interrupted = false;
   let unsafe = false;
   let current: Entry | undefined;
-  // A run counts as started once its command is written; before that it can
-  // still run in another launch.
-  let commandWritten = false;
+  let attempt: Attempt | undefined;
+  const queue = [...entries];
+  const attempts: Attempt[] = [];
+  // Fixture loads, or campaigns, of this launch.
+  let loads = 0;
+  // Scenarios that ran on the current load, and whether the last one may have left
+  // its world as it was. The game knows how its cleanup ended and compares the world.
+  let scenariosSinceLoad = 0;
+  let clean = false;
+  /** A run that did not pass on a reused world is no verdict: its scenario goes next, on its own load. */
+  const retry = (entry: Entry, status: string): void => {
+    if (attempt !== undefined) attempt.retried = true;
+    delete entry.runId;
+    queue.unshift(entry);
+    clean = false;
+    platform.writeOutput(`RETRY ${entry.scenario.id}: ${status} on a reused world; repeats after a reload`);
+  };
+  // A runtime run starts with its command. A campaign has its command before the
+  // main menu exists, and starts once a client Lua state answers from that menu.
+  // Before its start, a run can still have its turn in another launch.
+  let started = false;
 
   try {
-    for (const [index, entry] of entries.entries()) {
+    while (queue.length > 0) {
       throwIfAborted(signal);
+      const askReuse = reuseWorld && clean && scenariosSinceLoad < BG3_MAX_SCENARIOS_PER_LOAD;
+      // A question at the limit may still end in a reload, so the limit can be passed by one load.
+      if (loads > maxSessionRuns || (loads === maxSessionRuns && !askReuse) || attempts.length >= BG3_SESSION_MAX_POSITION) {
+        endReason = POSITIONS_USED;
+        break;
+      }
+      const entry = queue.shift() as Entry;
       current = entry;
-      commandWritten = false;
-      const scenario = runtimeScenario(entry);
-      const position = index + 1;
+      attempt = undefined;
+      started = false;
+      const scenario = entry.scenario;
+      const position = attempts.length + 1;
       const runId = platform.runId();
       if (position === 1) {
         launchRunId = runId;
@@ -361,10 +476,11 @@ async function runSession(
       }
       entry.runId = runId;
       platform.writeOutput(
-        `SESSION ${sessionId} ${position}/${entries.length} ${scenario.id} ${runId}`,
+        `SESSION ${sessionId} ${position}/${position + queue.length} ${scenario.id} ${runId}`,
       );
       const createdAt = platform.now();
-      const expiresAtEpochMs = createdAt.getTime() + scenario.timeoutMs;
+      const timeoutMs = position === 1 ? launchRunTimeoutMs(scenario) : scenario.timeoutMs;
+      const expiresAtEpochMs = createdAt.getTime() + timeoutMs;
       const arm: Bg3TestArm = {
         schemaVersion: BG3_TEST_PROTOCOL_VERSION,
         runId,
@@ -374,94 +490,167 @@ async function runSession(
         expiresAt: new Date(expiresAtEpochMs).toISOString(),
         createdAtEpochMs: createdAt.getTime(),
         expiresAtEpochMs,
-        timeoutMs: scenario.timeoutMs,
+        timeoutMs,
         session: {
           sessionId,
           position,
           launchRunId,
           ...(previousRunId === undefined ? {} : { previousRunId }),
+          ...(reuseWorld ? { reuseWorld: true } : {}),
         },
       } as Bg3TestArm;
       const remaining = (phase: string): number => {
         const remainingMs = expiresAtEpochMs - platform.now().getTime();
         if (remainingMs <= 0) {
           throw new Bg3TestTimeoutError(
-            `Timed out after ${scenario.timeoutMs} ms before ${phase}`,
+            `Timed out after ${timeoutMs} ms before ${phase}`,
           );
         }
         return remainingMs;
       };
+      const createCommand = (): Bg3TestCommand => {
+        const commandCreatedAt = platform.now();
+        return {
+          schemaVersion: BG3_TEST_PROTOCOL_VERSION,
+          runId,
+          scenarioId: scenario.id,
+          ...wireTarget(scenario),
+          createdAt: commandCreatedAt.toISOString(),
+          expiresAt: new Date(expiresAtEpochMs).toISOString(),
+          createdAtEpochMs: commandCreatedAt.getTime(),
+          expiresAtEpochMs,
+          timeoutMs: expiresAtEpochMs - commandCreatedAt.getTime(),
+        };
+      };
 
+      let reusedAfter: number | undefined;
+      let restored: string | undefined;
       if (position === 1) {
         await platform.cleanupRun(runId);
         await platform.armRun(arm);
         finalRunId = runId;
         throwIfAborted(signal);
-        launched = await platform.launchGame(fixture.saveId, runId, "runtime", display);
-        throwIfAborted(signal);
-        await platform.waitForModLoad(
-          runId,
-          scenario.id,
-          "runtime",
-          Math.min(MOD_LOAD_TIMEOUT_MS, remaining("verifying required BG3 mods")),
-        );
-        platform.writeOutput("PASS mods-loaded: Required BG3 mods are loaded in order");
-        throwIfAborted(signal);
-        await platform.waitForSaveLoaded(
-          fixture.saveId,
-          createdAt,
-          remaining("verifying the loaded save"),
-        );
+        if (campaign) {
+          await platform.writeCommand(createCommand());
+          throwIfAborted(signal);
+        }
+        loads = 1;
+        launched = await platform.launchGame(campaign ? undefined : start.saveId, runId, start.mode, display);
       } else {
         if (previousRunId === undefined) throw new Error("BG3 session lost its previous run");
         await releaseSessionRun(previousRunId);
         throwIfAborted(signal);
-        await armSessionRun(arm);
+        await armSessionRun(
+          arm,
+          campaign ? createCommand() : undefined,
+          askReuse ? scenariosSinceLoad : undefined,
+        );
         finalRunId = runId;
         throwIfAborted(signal);
-        await waitForSessionReload(
-          runId,
-          Math.min(RELOAD_TIMEOUT_MS, remaining("reloading the fixture save")),
-        );
-        platform.writeOutput(`PASS fixture-reloaded: ${fixture.saveId} reloaded in game for position ${position}`);
-        throwIfAborted(signal);
-        await platform.waitForModLoad(
-          runId,
-          scenario.id,
-          "runtime",
-          Math.min(MOD_LOAD_TIMEOUT_MS, remaining("verifying required BG3 mods")),
-        );
-        platform.writeOutput("PASS mods-loaded: Required BG3 mods are loaded in order");
+        if (askReuse) {
+          const answer = await waitForSessionReuse(runId, Math.min(REUSE_TIMEOUT_MS, remaining("reusing the loaded world")));
+          if (answer.restored !== undefined) {
+            platform.writeOutput(`RESTORED world: position ${position}, before the last comparison: ${answer.restored}`);
+          }
+          if (answer.reused) {
+            reusedAfter = scenariosSinceLoad;
+            restored = answer.restored;
+            platform.writeOutput(
+              `PASS world-reused: position ${position} continues the loaded save (${scenariosSinceLoad} since the load)`,
+            );
+          } else {
+            platform.writeOutput(`REFUSED world-reuse: position ${position} reloads the fixture: ${answer.difference}`);
+          }
+          throwIfAborted(signal);
+        }
+        if (reusedAfter === undefined) {
+          await waitForSessionReload(
+            runId,
+            Math.min(RELOAD_TIMEOUT_MS, remaining(campaign ? "returning to the main menu" : "reloading the fixture save")),
+          );
+          scenariosSinceLoad = 0;
+          loads += 1;
+          platform.writeOutput(
+            campaign
+              ? `PASS menu-returned: the same BG3 reached the main menu for position ${position} in ${platform.now().getTime() - createdAt.getTime()} ms`
+              : `PASS fixture-reloaded: ${start.saveId} reloaded in game for position ${position}`,
+          );
+        }
       }
       throwIfAborted(signal);
-
-      const commandCreatedAt = platform.now();
-      const commandTimeoutMs = remaining("sending the scenario command");
-      const command: Bg3TestCommand = {
-        schemaVersion: BG3_TEST_PROTOCOL_VERSION,
+      await platform.waitForModLoad(
         runId,
+        scenario.id,
+        start.mode,
+        Math.min(MOD_LOAD_TIMEOUT_MS, remaining("verifying required BG3 mods")),
+      );
+      platform.writeOutput("PASS mods-loaded: Required BG3 mods are loaded in order");
+      throwIfAborted(signal);
+
+      if (campaign) {
+        const readyTimeoutMs = remaining("the character-creation client became ready");
+        try {
+          await platform.waitForClientReady?.(
+            runId,
+            scenario.id,
+            Math.min(BG3_CAMPAIGN_CLIENT_READY_TIMEOUT_MS, readyTimeoutMs),
+          );
+        } catch (error) {
+          if (error instanceof Bg3TestTimeoutError) throw new CampaignNotReadyError(error.message);
+          throw error;
+        }
+      } else {
+        if (position === 1) {
+          await platform.waitForSaveLoaded(start.saveId, createdAt, remaining("verifying the loaded save"));
+          throwIfAborted(signal);
+        }
+        remaining("sending the scenario command");
+        await platform.writeCommand(createCommand());
+      }
+      started = true;
+      attempt = {
         scenarioId: scenario.id,
-        ...wireTarget(scenario),
-        createdAt: commandCreatedAt.toISOString(),
-        expiresAt: new Date(expiresAtEpochMs).toISOString(),
-        createdAtEpochMs: commandCreatedAt.getTime(),
-        expiresAtEpochMs,
-        timeoutMs: commandTimeoutMs,
+        runId,
+        ...(reusedAfter === undefined ? {} : { scenariosSinceLoad: reusedAfter }),
+        ...(restored === undefined ? {} : { restored }),
       };
-      await platform.writeCommand(command);
-      commandWritten = true;
+      attempts.push(attempt);
+      scenariosSinceLoad += 1;
       const result = reportBg3Result(
         platform,
         scenario,
-        await platform.readResult(runId, commandTimeoutMs),
+        await platform.readResult(runId, remaining("reading the scenario result")),
         arm,
       );
+      attempt.status = result?.status ?? "error";
+      const errorCode = result === undefined ? "invalid-result" : result.error?.code;
+      if (errorCode !== undefined) attempt.errorCode = errorCode;
+      previousRunId = runId;
+      clean = result !== undefined && bg3ResultAllowsSessionToContinue(result);
+      if (reusedAfter !== undefined && result?.status !== "passed") {
+        retry(entry, attempt.status);
+        current = undefined;
+        if (result !== undefined && bg3ResultAllowsSessionToContinue(result)) continue;
+        endReason = `retry-${attempt.status}:${errorCode ?? ""}`;
+        break;
+      }
       if (result === undefined) {
         entry.status = "error";
         entry.errorCode = "invalid-result";
         endReason = "invalid-result";
         break;
       }
+      if (campaign && bg3CampaignNeverStarted(errorCode)) {
+        // BG3 may still show the box that stopped it, so this process plays nothing else.
+        if (repeatsFailedStart(entry, errorCode, platform)) {
+          attempt.retried = true;
+          queue.unshift(entry);
+        }
+        current = undefined;
+        endReason = errorCode;
+        break;
+      }
+      platform.writeOutput(`WORLD ${scenario.id}: ${describeWorld(attempt, campaign)}`);
       platform.writeOutput(`${result.status === "passed" ? "PASS" : "FAIL"} ${scenario.id}`);
       entry.status = result.status;
       if (result.error !== undefined) entry.errorCode = result.error.code;
@@ -471,10 +660,9 @@ async function runSession(
           break;
         }
         platform.writeOutput(
-          `CONTINUE ${scenario.id}: ${result.status} ended cleanly; the next position reloads the fixture`,
+          `CONTINUE ${scenario.id}: ${result.status} ended cleanly; the next position ${campaign ? "starts another campaign" : reuseWorld ? "asks for this world" : "reloads the fixture"}`,
         );
       }
-      previousRunId = runId;
       current = undefined;
     }
   } catch (error) {
@@ -487,6 +675,9 @@ async function runSession(
       interrupted = true;
       code = "interrupted";
       platform.writeOutput(`ERROR interrupted: ${error.message}`);
+    } else if (error instanceof CampaignNotReadyError) {
+      code = BG3_CAMPAIGN_CLIENT_NOT_READY;
+      platform.writeOutput(`ERROR ${code}: ${error.message}`);
     } else if (error instanceof Bg3TestTimeoutError) {
       code = "timeout";
       platform.writeOutput(`ERROR timeout: ${error.message}`);
@@ -498,13 +689,26 @@ async function runSession(
       platform.writeOutput(`ERROR runtime: ${describeBg3TestError(error)}`);
     }
     endReason = code;
-    if (current !== undefined && current.status === undefined) {
-      if (commandWritten) {
-        current.status = "error";
-        current.errorCode = code;
-      } else {
-        // No command reached BG3, so the scenario never ran.
+    if (current !== undefined && error instanceof CampaignNotReadyError) {
+      if (repeatsFailedStart(current, code, platform)) queue.unshift(current);
+    } else if (current !== undefined && current.status === undefined) {
+      if (!started || attempt === undefined) {
+        // The scenario never ran.
         delete current.runId;
+        queue.unshift(current);
+      } else {
+        attempt.status = "error";
+        attempt.errorCode = code;
+        if (attempt.scenariosSinceLoad === undefined) {
+          current.status = "error";
+          current.errorCode = code;
+        } else if (interrupted || unsafe) {
+          // The batch ends here, so nothing repeats the run that was no verdict.
+          delete current.runId;
+          queue.unshift(current);
+        } else {
+          retry(current, "error");
+        }
       }
     }
   }
@@ -542,20 +746,32 @@ async function runSession(
     const record: Bg3SessionRecord = {
       schemaVersion: 1,
       sessionId,
-      fixtureId: fixture.id,
-      saveId: fixture.saveId,
+      ...(start.kind === "fixture" ? { fixtureId: start.fixtureId } : {}),
+      saveId: start.saveId,
       display,
       ...(launchRunId === undefined ? {} : { launchRunId }),
       startedAt: startedAt.toISOString(),
       completedAt: platform.now().toISOString(),
       endReason,
-      runs: entries.map((entry, index) => ({
-        position: index + 1,
-        scenarioId: entry.scenario.id,
-        status: entry.status ?? "not-run",
-        ...(entry.status === undefined || entry.runId === undefined ? {} : { runId: entry.runId }),
-        ...(entry.errorCode === undefined ? {} : { errorCode: entry.errorCode }),
-      })),
+      runs: [
+        ...attempts.map((run, index) => ({
+          position: index + 1,
+          scenarioId: run.scenarioId,
+          status: run.status ?? "error",
+          runId: run.runId,
+          ...(run.errorCode === undefined ? {} : { errorCode: run.errorCode }),
+          ...(run.scenariosSinceLoad === undefined
+            ? {}
+            : { reused: true as const, scenariosSinceLoad: run.scenariosSinceLoad }),
+          ...(run.restored === undefined ? {} : { restored: run.restored }),
+          ...(run.retried === true ? { retried: true as const } : {}),
+        })),
+        ...queue.map((entry, index) => ({
+          position: attempts.length + index + 1,
+          scenarioId: entry.scenario.id,
+          status: "not-run" as const,
+        })),
+      ],
     };
     try {
       await platform.recordSession(sessionId, record);
@@ -570,15 +786,21 @@ async function runSession(
     endReason,
     interrupted,
     unsafe,
-    remaining: entries.filter((entry) => entry.status === undefined),
+    remaining: queue,
   };
 }
 
 /**
  * Runs `--scenarios a,b,c` or `--scenarios-file <path>`. Runtime scenarios that
  * share a fixture run in one BG3 launch and reload the fixture save in game
- * between scenarios. The first scenario that does not pass, or any crash, ends
- * the batch; every scenario that did not start is reported as NOT-RUN.
+ * between scenarios. With --campaign-sessions, discarded campaigns with the same
+ * mods share one too and return to the main menu between them. With --reuse-world,
+ * a scenario that ended cleanly hands its loaded world to the next one when the game
+ * finds it as the save left it, or can put it back exactly; a scenario that does not
+ * pass there runs again on its own load, and only that result counts. A campaign that
+ * never started ends its launch, and its scenario goes once more in the next one. The first
+ * scenario that does not pass, or any crash, ends the batch; every scenario that
+ * did not start is reported as NOT-RUN.
  */
 export async function runBg3TestSessions(
   arguments_: readonly string[],
@@ -591,11 +813,15 @@ export async function runBg3TestSessions(
   let explicitDisplay: Bg3TestDisplayMode | undefined;
   let continueAfterFail = false;
   let relaunchAfterCrash = false;
+  let reuseWorld = false;
+  let maxSessionRuns = DEFAULT_MAX_SESSION_RUNS;
   try {
     const flags = parseSessionFlags(arguments_);
     explicitDisplay = flags.explicitDisplay;
     continueAfterFail = flags.continueAfterFail;
     relaunchAfterCrash = flags.relaunchAfterCrash;
+    reuseWorld = flags.reuseWorld;
+    maxSessionRuns = flags.maxSessionRuns;
     let ids: string[];
     if (flags.ids !== undefined) {
       ids = splitIds(flags.ids, /,/);
@@ -634,7 +860,7 @@ export async function runBg3TestSessions(
       }
       return scenario;
     });
-    units = planBg3SessionUnits(scenarios, flags.maxSessionRuns);
+    units = planBg3SessionUnits(scenarios, flags.maxSessionRuns, flags.campaignSessions, flags.reuseWorld);
   } catch (error) {
     if (error instanceof Bg3SessionUsageError) {
       platform.writeOutput(`ERROR ${error.code}: ${error.message}`);
@@ -649,35 +875,63 @@ export async function runBg3TestSessions(
   const sessionDisplay = explicitDisplay ?? "headless";
   const launches = units.length;
   platform.writeOutput(
-    `PLAN ${units.reduce((count, unit) => count + unitEntries(unit).length, 0)} scenarios in ${launches} launches`,
+    `PLAN ${units.reduce((count, unit) => count + unitEntries(unit).length, 0)} scenarios in ${reuseWorld ? "at least " : ""}${launches} launches`,
   );
 
   let interrupted = false;
   let relaunches = 0;
+  let singleCrashes = 0;
   batch: for (const unit of units) {
     if (unit.kind === "single") {
-      const outcome = await runSingle(unit.entry, explicitDisplay, platform, catalog, signal);
+      let outcome = await runSingle(unit.entry, explicitDisplay, platform, catalog, signal);
       interrupted ||= outcome.interrupted;
-      // A single run had its own launch, so a failure there leaves nothing
-      // behind for the next unit; a thrown finalization error or an
-      // interruption still stops the batch.
-      const fatal = outcome.interrupted || unit.entry.errorCode === "runtime";
-      if (fatal || (outcome.stop && !continueAfterFail && !relaunchAfterCrash)) break;
+      if (outcome.interrupted || outcome.unsafe) break;
+      // A single run had its own launch, so neither a failure nor a crash there
+      // leaves anything behind for the next unit. A crash needs the relaunch flag.
+      if (outcome.crashed) {
+        if (!relaunchAfterCrash) break;
+        if (outcome.repeat === true) {
+          outcome = await runSingle(unit.entry, explicitDisplay, platform, catalog, signal);
+          interrupted ||= outcome.interrupted;
+          if (outcome.interrupted || outcome.unsafe) break;
+        }
+      }
+      if (outcome.crashed) {
+        singleCrashes += 1;
+        if (singleCrashes >= MAX_CONSECUTIVE_SINGLE_CRASHES) {
+          platform.writeOutput(
+            `ERROR relaunch-limit: ${MAX_CONSECUTIVE_SINGLE_CRASHES} single launches in a row died`,
+          );
+          break;
+        }
+        platform.writeOutput(`CONTINUE ${unit.entry.scenario.id}: its own launch died and was closed`);
+        continue;
+      }
+      singleCrashes = 0;
+      if (outcome.stop && !continueAfterFail && !relaunchAfterCrash) break;
       continue;
     }
     let pending: Entry[] = unit.entries;
     while (true) {
       const outcome = await runSession(
-        pending, unit.fixture, sessionDisplay, platform, signal, continueAfterFail,
+        pending, unit.start, sessionDisplay, platform, signal, continueAfterFail, maxSessionRuns, reuseWorld,
       );
       interrupted ||= outcome.interrupted;
       if (outcome.interrupted || outcome.unsafe) break batch;
       if (outcome.endReason === "completed") break;
+      if (outcome.endReason === POSITIONS_USED) {
+        platform.writeOutput(
+          `NEXT-LAUNCH: ${outcome.remaining.length} scenarios are left and this launch used its ${maxSessionRuns} ${unit.start.kind === "fixture" ? "loads" : "campaigns"}`,
+        );
+        pending = outcome.remaining;
+        continue;
+      }
       if (!relaunchAfterCrash) break batch;
       if (outcome.remaining.length === 0) break;
+      if (pending.some((entry) => entry.status === "passed" || entry.status === "failed")) relaunches = 0;
       if (relaunches >= MAX_RELAUNCHES) {
         platform.writeOutput(
-          `ERROR relaunch-limit: ${MAX_RELAUNCHES} relaunches used; ${outcome.remaining.length} scenarios are not run`,
+          `ERROR relaunch-limit: ${MAX_RELAUNCHES} relaunches in a row without a verdict; ${outcome.remaining.length} scenarios are not run`,
         );
         break batch;
       }

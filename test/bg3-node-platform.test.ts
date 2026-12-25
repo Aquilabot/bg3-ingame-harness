@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   stat,
   utimes,
@@ -13,6 +14,7 @@ import path from "node:path";
 import {
   bg3SteamLaunchArguments,
   BG3_SERVER_FINALIZING_DISCOVERY_GRACE_MS,
+  BG3_NEVER_STARTED_GRACE_MS,
   BG3_SERVER_RESULT_DRAIN_MS,
   bg3HeadlessOutputCreateArguments,
   bg3HeadlessWindowCommands,
@@ -53,7 +55,7 @@ import {
   waitForBg3ModLoad,
   waitForBg3Result,
 } from "../src/node-platform.js";
-import type { Bg3TestCommand } from "../src/protocol.js";
+import type { Bg3TestArm, Bg3TestCommand } from "../src/protocol.js";
 import type { Bg3SteamCloudManager } from "../src/steam-cloud.js";
 import { runBg3Test } from "../src/runner.js";
 import { harnessMod, testCatalog, testPlatformOptions, testProtectedSaves } from "./fixtures.js";
@@ -146,6 +148,56 @@ describe("Node BG3 platform", () => {
       },
     })).resolves.toBe(serverResult);
     expect(fallbackReads).toBe(0);
+  });
+
+  describe("a campaign that never started", () => {
+    const clientError = (code: string) => JSON.stringify({
+      schemaVersion: 2, runId: "run-stuck", scenarioId: "example.stuck", status: "error",
+      startedAtEpochMs: 0, completedAtEpochMs: 20_000, assertions: [], error: { code, message: "stuck" },
+    });
+    const ready = JSON.stringify({
+      schemaVersion: 2, runId: "run-stuck", scenarioId: "example.stuck", status: "ready", readyAtEpochMs: 100,
+    });
+    const from = (startMs: number, contents: string) => (nowMs: number) => nowMs >= startMs ? contents : undefined;
+    const read = async (files: Record<string, (nowMs: number) => string | undefined>) => {
+      let nowMs = 0;
+      const contents = await waitForBg3Result({
+        runId: "run-stuck", scenarioId: "example.stuck", createdAtEpochMs: 0, expiresAtEpochMs: 600_000,
+        timeoutMs: 600_000, pollMs: 250, maxBytes: 4_096, startupGraceMs: 30_000,
+        neverStartedGraceMs: BG3_NEVER_STARTED_GRACE_MS, finalizingDiscoveryGraceMs: 1_000, resultDrainMs: 1_000,
+        assertGameRunning: async () => undefined,
+        now: () => nowMs,
+        sleep: async (durationMs) => { nowMs += durationMs; },
+        readArtifact: async (name) => {
+          const found = files[name]?.(nowMs);
+          return found === undefined ? undefined : { size: found.length, contents: found };
+        },
+      });
+      return { contents, nowMs };
+    };
+
+    it.each([["with", true], ["without", false]])("ends in seconds %s a server", async (_label, server) => {
+      const error = clientError("campaign-start-message-box");
+      expect(await read({
+        "client-error.json": from(20_000, error), ...(server ? { "server-ready.json": () => ready } : {}),
+      })).toEqual({ contents: error, nowMs: 35_000 });
+    });
+
+    it("prefers the result of the server when it comes in time", async () => {
+      const result = '{"source":"server"}';
+      expect(await read({
+        "client-error.json": from(20_000, clientError("campaign-start-stalled")), "result.json": from(22_000, result),
+      })).toEqual({ contents: result, nowMs: 22_000 });
+    });
+
+    it("leaves any other client error and a broken file to the server", async () => {
+      const result = '{"source":"server"}';
+      for (const contents of [clientError("character-creation-timeout"), '{"error":{"code":"campaign-start-stalled"}}', "{"]) {
+        expect(await read({
+          "server-ready.json": () => ready, "client-error.json": from(20_000, contents), "result.json": from(300_000, result),
+        })).toEqual({ contents: result, nowMs: 300_000 });
+      }
+    });
   });
 
   it("discovers finalizing at the deadline and drains only result retries", async () => {
@@ -805,7 +857,14 @@ describe("Node BG3 platform", () => {
       };
       const fixturePolicy: Bg3TestCommand = { ...target, savePolicy: "create-test-fixture" };
       await expect(platform.armRun(fixturePolicy)).rejects.toThrow("Refusing to arm");
-      await platform.armRun(target);
+      for (const refused of [{ ...target, menuReturnProbe: false }, { ...fixturePolicy, menuReturnProbe: true }]) {
+        await expect(platform.armRun(refused as unknown as Bg3TestArm)).rejects.toThrow("Refusing to arm");
+      }
+      await platform.armRun({ ...target, menuReturnProbe: true });
+      // Without its own live and finished campaign the probe asks for nothing.
+      await expect(platform.probeMenuReturn!(target.runId, target.scenarioId, 1_000, () => {})).rejects.toThrow(
+        "requires its own finished and discarded live campaign",
+      );
       await expect(platform.writeCommand(fixturePolicy)).rejects.toThrow("does not match the armed run");
       await platform.writeCommand(target);
       await expect(platform.validateNewSave!(target.runId, 1_000)).rejects.toThrow(
@@ -816,6 +875,27 @@ describe("Node BG3 platform", () => {
       expect(bg3ArmPermitsTestSave({ ...target, mode: "runtime", saveId: "harness-fixture__AutoSave_0",
         savePolicy: "never", creationPlan: undefined } as unknown as Bg3TestCommand)).toBe(false);
       await platform.cleanupRun(target.runId);
+
+      // The same campaign may open a session, and only its live and finished launch lets another one follow.
+      const session = { sessionId: `session-${target.runId}`, position: 1, launchRunId: target.runId };
+      const files = async () => (await readdir(path.join(
+        userRoot, ".local", "share", "Steam", "steamapps", "compatdata", "1086940", "pfx", "drive_c", "users", "steamuser",
+        "AppData", "Local", "Larian Studios", "Baldur's Gate 3", "Script Extender", "BG3InGameHarness", "TestHarness",
+      ), { recursive: true })).filter((file) => file.includes("run-discard") || file === "arm.json").sort();
+      await expect(platform.armRun({ ...fixturePolicy, session })).rejects.toThrow("Refusing to arm");
+      expect(await files()).toEqual([]);
+      await platform.armRun({ ...target, session });
+      await platform.writeCommand(target);
+      const nextRunId = "run-discard-next";
+      const next = { ...target, runId: nextRunId, session: {
+        ...session, position: 2, previousRunId: target.runId,
+      } };
+      await expect(platform.releaseSessionRun!(target.runId)).rejects.toThrow("not the finished run of the live BG3 session");
+      await expect(platform.armSessionRun!(next, { ...target, runId: nextRunId })).rejects.toThrow("into the live BG3 session");
+      await expect(platform.waitForSessionReload!(nextRunId, 1_000)).rejects.toThrow("outside the live BG3 session");
+      expect(await files()).toEqual(["arm.json", path.join("runs", target.runId), path.join("runs", target.runId, "command.json")]);
+      await platform.cleanupRun(target.runId);
+      expect(await files()).toEqual([]);
     } finally {
       await rm(userRoot, { recursive: true, force: true });
     }
@@ -2112,7 +2192,8 @@ describe("Node BG3 platform", () => {
         Buffer.alloc(1_048_577, "x"),
       );
 
-      await expect(platform.readResult(runId, 10)).rejects.toThrow(
+      // The limit covers the first read of the file: 10 ms ran out before it on a loaded machine.
+      await expect(platform.readResult(runId, 500)).rejects.toThrow(
         `${label} exceeds 1048576 bytes`,
       );
     } finally {
@@ -3739,6 +3820,28 @@ describe("Node BG3 platform recovery mode", () => {
       await expect(withoutHyprland(async () => f.platform.recoverSharedState!()))
         .resolves.toBe("No expired BG3 run lock was held; shared state is restored");
       await expect(stat(path.join(f.harnessRoot, "active.lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(f.userRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["its own session", "run-expired-recover", false],
+    ["another launch", "run-somebody-else", true],
+  ])("removes a later arm of %s only when it owns it", async (_name, launchRunId, kept) => {
+    const f = await recoveryFixture(expiredOwner("pending-steam"));
+    try {
+      for (const id of ["run-second", "run-third"]) await mkdir(path.join(f.harnessRoot, "runs", id), { recursive: true });
+      await writeFile(path.join(f.harnessRoot, "arm.json"), JSON.stringify({
+        runId: "run-third", session: { launchRunId, previousRunId: "run-second" },
+      }));
+      await withoutHyprland(async () => {
+        await expect(runBg3Test(["--recover"], f.platform, testCatalog)).resolves.toBe(0);
+      });
+      for (const left of ["arm.json", "runs/run-second", "runs/run-third"]) {
+        expect(await stat(path.join(f.harnessRoot, left)).then(() => true, () => false)).toBe(kept);
+      }
+      await expect(stat(path.join(f.harnessRoot, "runs/run-expired-recover"))).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       await rm(f.userRoot, { recursive: true, force: true });
     }

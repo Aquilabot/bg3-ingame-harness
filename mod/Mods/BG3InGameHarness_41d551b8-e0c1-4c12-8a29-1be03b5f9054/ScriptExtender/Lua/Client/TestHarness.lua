@@ -11,6 +11,15 @@ local MAX_ASSERTIONS = 4096
 local MAX_IDENTIFIER_LENGTH = 100
 local ERROR_WRITE_RETRY_MS = 100
 local ERROR_WRITE_MAX_ATTEMPTS = 300
+local UI_STEP_STALL_MS = 120000
+-- How long a campaign may take to start, from 133 measured starts and 814 creation screens in the engine logs.
+-- BG3 left the creation screen 0.7 to 7.4 s after FinishCreating, and no loading state outside the videos lasted
+-- more than 41.6 s.
+local MESSAGE_BOX_PATIENCE_MS = 10000
+local CAMPAIGN_LEAVE_TIMEOUT_MS = 30000
+local LOADING_STALL_TIMEOUT_MS = 120000
+-- A result may arrive this long after its arm expired, and the next arm of the session follows it.
+local SESSION_RETURN_WATCH_MS = 180000
 
 local TestHarness = {
     StartupBypassEnabled = false,
@@ -54,6 +63,65 @@ local function isNonBlankString(value)
     return type(value) == "string" and value:match("^%s*$") == nil
 end
 
+-- A race may ask for several passives at once: at most two native selectors, told apart by
+-- capacity, each filled completely with distinct exact Stats ids (racePassiveGroups).
+local function isArrayOf(value, count)
+    if type(value) ~= "table" or #value ~= count then return false end
+    for key in pairs(value) do
+        if type(key) ~= "number" or key < 1 or key > count or key % 1 ~= 0 then return false end
+    end
+    return true
+end
+
+local function validateRacePassiveGroups(groups)
+    if type(groups) ~= "table" or #groups < 1 or #groups > 2 or not isArrayOf(groups, #groups) then return false end
+    local capacities, ids = {}, {}
+    for _, group in ipairs(groups) do
+        if type(group) ~= "table" then return false end
+        for key in pairs(group) do
+            if key ~= "capacity" and key ~= "passiveIds" then return false end
+        end
+        local capacity = group.capacity
+        if type(capacity) ~= "number" or capacity % 1 ~= 0 or capacity < 1 or capacity > 9 or capacities[capacity] then
+            return false
+        end
+        capacities[capacity] = true
+        if not isArrayOf(group.passiveIds, capacity) then return false end
+        for _, id in ipairs(group.passiveIds) do
+            if type(id) ~= "string" or #id > 150 or id:match("^[A-Za-z][A-Za-z0-9_]*$") == nil or ids[id] then
+                return false
+            end
+            ids[id] = true
+        end
+    end
+    return true
+end
+
+local function sameRacePassiveGroups(left, right)
+    if left == nil or right == nil then return left == nil and right == nil end
+    if #left ~= #right then return false end
+    for index, group in ipairs(left) do
+        local other = right[index]
+        if type(other) ~= "table" or group.capacity ~= other.capacity
+            or type(other.passiveIds) ~= "table" or #group.passiveIds ~= #other.passiveIds then return false end
+        for slot, id in ipairs(group.passiveIds) do
+            if other.passiveIds[slot] ~= id then return false end
+        end
+    end
+    return true
+end
+
+local function copyRacePassiveGroups(groups)
+    if groups == nil then return nil end
+    local copy = {}
+    for index, group in ipairs(groups) do
+        local ids = {}
+        for slot, id in ipairs(group.passiveIds) do ids[slot] = id end
+        copy[index] = { capacity = group.capacity, passiveIds = ids }
+    end
+    return copy
+end
+
 local CREATION_PLAN_KEYS = {
     kind = true,
     backgroundUuid = true,
@@ -62,6 +130,7 @@ local CREATION_PLAN_KEYS = {
     raceUuid = true,
     subRaceUuid = true,
     racePassiveId = true,
+    racePassiveGroups = true,
     requiredTransitionModUuid = true
 }
 
@@ -84,6 +153,8 @@ local function validateCreationPlan(plan)
         and (plan.racePassiveId == nil or isUuid(plan.raceUuid)
             and type(plan.racePassiveId) == "string" and #plan.racePassiveId <= 150
             and plan.racePassiveId:match("^[A-Za-z][A-Za-z0-9_]*$") ~= nil)
+        and (plan.racePassiveGroups == nil or isUuid(plan.raceUuid) and plan.racePassiveId == nil
+            and validateRacePassiveGroups(plan.racePassiveGroups))
 end
 
 local function isNonNegativeInteger(value)
@@ -201,6 +272,7 @@ local function validateCommand(command, arm)
         and command.creationPlan.raceUuid == arm.creationPlan.raceUuid
         and command.creationPlan.subRaceUuid == arm.creationPlan.subRaceUuid
         and command.creationPlan.racePassiveId == arm.creationPlan.racePassiveId
+        and sameRacePassiveGroups(command.creationPlan.racePassiveGroups, arm.creationPlan.racePassiveGroups)
         and command.creationPlan.requiredTransitionModUuid
             == arm.creationPlan.requiredTransitionModUuid
 end
@@ -681,12 +753,14 @@ local function describeUiCollection(collection)
     return description
 end
 
-local function captureUiDiagnostics(arm)
+local function captureUiDiagnostics(arm, uiDispatchMode, campaignStart)
     local diagnostics = {
+        CampaignStart = campaignStart,
         schemaVersion = PROTOCOL_VERSION,
         runId = arm.runId,
         scenarioId = arm.scenarioId,
         capturedAtEpochMs = epochMilliseconds(),
+        UiDispatch = uiDispatchMode,
         ActiveWidgets = {}
     }
     for _, widget in ipairs(activeWidgets()) do
@@ -763,15 +837,19 @@ local function executeCommand(context, propertyName, parameter)
 end
 
 local function chooseDontResetTutorials(messageBox, creation)
+    -- UIAccept resets the tutorials of the user's profile, so the button is chosen by its event and never by its place.
     local actions = safeGetProperty(messageBox, "Actions")
-    if actions ~= nil then
-        local read, dontResetAction = pcall(function()
-            return actions[2]
+    for index = 1, 6 do
+        local read, action = pcall(function()
+            return actions[index]
         end)
-        if read and dontResetAction ~= nil then
+        if not read or action == nil then
+            break
+        end
+        if tostring(safeGetProperty(action, "BoundEvent")) == "UICancel" then
             return executeNoesisCommand(
-                safeGetProperty(dontResetAction, "ActionCommand"),
-                safeGetProperty(dontResetAction, "ActionCommandParameter")
+                safeGetProperty(action, "ActionCommand"),
+                safeGetProperty(action, "ActionCommandParameter")
             )
         end
     end
@@ -823,7 +901,7 @@ end
 
 local function selectClass(creation, plan, state)
     if plan.classUuid == nil then return true end
-    local selector = Ext.Require("Client/ClassSelection.lua")
+    local selector = Ext.Require(ModuleUUID, "Client/ClassSelection.lua")
     return selector.Select(creation, plan, state, safeGetProperty, safeSetProperty)
 end
 
@@ -1148,7 +1226,7 @@ local function readRacePassive(creation, passiveId)
 end
 
 local function prepareRacialSelectionPanel(widget, plan, state)
-    if not plan.racePassiveId or state.RacePanelPrepared then return true end
+    if not (plan.racePassiveId or plan.racePassiveGroups) or state.RacePanelPrepared then return true end
     local flow = findNamedElement(widget, "flowPage")
     local tabs = findNamedElement(widget, "gameplayTabs")
     local tab = findNamedElement(widget, "raceTab")
@@ -1262,6 +1340,169 @@ local function selectRacePassive(creation, plan, arm, state, confirmOnly)
     return false, "racial-passive-command-pending"
 end
 
+-- A multi-choice racial selector (for example a race that picks eight traits). Each requested
+-- group matches exactly one native selector by its capacity and by holding every requested
+-- passive once; entries are matched by localization handle.
+local MAX_GROUP_ENTRIES = 256
+
+local function readRacePassiveGroup(creation, requested)
+    local wanted, wantedCount = {}, 0
+    for _, id in ipairs(requested.passiveIds) do
+        local loaded, displayName = pcall(function() return Ext.Stats.Get(id).DisplayName end)
+        if not loaded or type(displayName) ~= "string" or not displayName:match(BACKGROUND_HANDLE_PATTERN) then
+            return nil, "racial-passive-stats-name-unavailable"
+        end
+        if wanted[displayName] then return nil, "racial-passive-group-shared-handle" end
+        wanted[displayName], wantedCount = id, wantedCount + 1
+    end
+    local progression = safeGetProperty(creation, "RaceProgressionDetails")
+    local match, candidates = nil, 0
+    for _, scope in ipairs({ "NotSubPassiveSelectors", "SubPassiveSelectors" }) do
+        local groups = safeGetProperty(progression, scope)
+        if groups == nil then return nil, "racial-passive-groups-unavailable" end
+        for groupIndex, group in ipairs(groups) do
+            if groupIndex > 8 then return nil, "racial-passive-group-limit" end
+            if safeGetProperty(group, "MaxSelectedPassiveCount") == requested.capacity then
+                local passives = safeGetProperty(group, "Passives")
+                if passives == nil then return nil, "racial-passive-entries-unavailable" end
+                local found = 0
+                for passiveIndex, passive in ipairs(passives) do
+                    if passiveIndex > MAX_GROUP_ENTRIES then return nil, "racial-passive-entry-limit" end
+                    if wanted[safeGetProperty(passive, "Name")] ~= nil then found = found + 1 end
+                end
+                if found >= wantedCount then
+                    candidates = candidates + 1
+                    match = { Group = group, Scope = scope }
+                end
+            end
+        end
+    end
+    if candidates ~= 1 then
+        return nil, candidates == 0 and "racial-passive-group-not-found" or "racial-passive-group-ambiguous"
+    end
+    if typeName(match.Group) ~= "ls.VMCharacterCreationPassives" then return nil, "racial-passive-group-unsupported" end
+    match.Entries, match.Selected, match.Items = 0, 0, {}
+    local names = {}
+    for _, passive in ipairs(safeGetProperty(match.Group, "Passives")) do
+        local name, value = safeGetProperty(passive, "Name"), safeGetProperty(passive, "Value")
+        if typeName(passive) ~= "ls.VMCharacterCreationPassive"
+            or type(name) ~= "string" or not name:match(BACKGROUND_HANDLE_PATTERN) or names[name]
+            or (value ~= 0 and value ~= 1) then return nil, "racial-passive-state-unavailable" end
+        names[name] = true
+        match.Entries = match.Entries + 1
+        if value == 1 then match.Selected = match.Selected + 1 end
+        match.Items[#match.Items + 1] = { Name = name, Value = value, Item = passive, Requested = wanted[name] ~= nil }
+    end
+    if match.Selected ~= safeGetProperty(match.Group, "SelectedPassiveCount") then
+        return nil, "racial-passive-count-pending"
+    end
+    local complete = safeGetProperty(match.Group, "IsComplete")
+    if type(complete) ~= "boolean" or complete ~= (match.Selected == requested.capacity) then
+        return nil, "racial-passive-completion-pending"
+    end
+    match.Complete = complete
+    return match
+end
+
+-- Fills every requested group through the native TogglePassive, one observed command at a
+-- time: unrequested choices are cleared first, then the requested ones are chosen. Proxies
+-- are reacquired on every poll; the budget is three commands per requested slot.
+local function selectRacePassiveGroups(creation, plan, arm, state, confirmOnly)
+    if not plan.racePassiveGroups then return true end
+    local selection = state.RacialPassiveGroups or { ActionCount = 0 }
+    state.RacialPassiveGroups = selection
+    if selection.CommandFailed then return false, selection.CommandFailed end
+    local budget = 0
+    for _, group in ipairs(plan.racePassiveGroups) do budget = budget + 3 * group.capacity end
+    local observation = { schemaVersion = PROTOCOL_VERSION, runId = arm.runId, scenarioId = arm.scenarioId,
+        observedAtEpochMs = epochMilliseconds(), raceUuid = plan.raceUuid, subRaceUuid = plan.subRaceUuid,
+        groups = {}, actionCount = selection.ActionCount, status = "pending" }
+    local function persist(status)
+        observation.status, observation.actionCount = status, selection.ActionCount
+        return saveJson(runPath(arm.runId, "client-racial-passive-groups.json"), observation)
+    end
+    local matches = {}
+    for index, requested in ipairs(plan.racePassiveGroups) do
+        local read, match, readError = pcall(readRacePassiveGroup, creation, requested)
+        if not read or not match then
+            selection.Verified, selection.LastSample = false, nil
+            local code = read and readError or "racial-passive-group-read-failed"
+            if selection.LastReadError ~= code then
+                local observed, bindings = pcall(observeRacialPassiveSelectors, creation)
+                observation.error, observation.groupIndex = code, index
+                observation.bindings = observed and bindings or { error = "passive-observation-failed" }
+                if not persist("pending") then return false, "racial-passive-observation-write-failed" end
+                selection.LastReadError = code
+            end
+            return false, code
+        end
+        matches[index] = match
+        observation.groups[index] = { capacity = requested.capacity, passiveIds = requested.passiveIds,
+            scope = match.Scope, entries = match.Entries, selected = match.Selected, complete = match.Complete }
+    end
+    selection.LastReadError = nil
+    if selection.ActionPending then
+        local pending, observed = selection.ActionPending, false
+        for _, item in ipairs(matches[pending.Group].Items) do
+            if item.Name == pending.Name and item.Value == pending.ExpectedValue then observed = true end
+        end
+        if not observed then return false, "racial-passive-command-pending" end
+        selection.ActionPending, selection.LastSample = nil, nil
+        if not persist("command-observed") then return false, "racial-passive-observation-write-failed" end
+        return false, "racial-passive-selection-settling"
+    end
+    local done, sample = true, {}
+    for index, match in ipairs(matches) do
+        done = done and match.Complete
+        for _, item in ipairs(match.Items) do
+            if (item.Value == 1) ~= item.Requested then done = false end
+            if item.Value == 1 then sample[#sample + 1] = index .. ":" .. item.Name end
+        end
+    end
+    if done then
+        local signature = table.concat(sample, ";")
+        if selection.LastSample ~= signature then
+            selection.LastSample = signature
+            if not persist("selection-settling") then return false, "racial-passive-observation-write-failed" end
+            return false, "racial-passive-selection-settling"
+        end
+        if not persist("verified") then return false, "racial-passive-observation-write-failed" end
+        selection.Verified = true
+        return true
+    end
+    selection.Verified, selection.LastSample = false, nil
+    if confirmOnly then return false, "racial-passive-changed-before-confirmation" end
+    if selection.ActionCount >= budget then return false, "racial-passive-command-limit" end
+    for index, match in ipairs(matches) do
+        local target, expectedValue
+        for _, item in ipairs(match.Items) do
+            if item.Value == 1 and not item.Requested then target, expectedValue = item, 0; break end
+        end
+        if target == nil and match.Selected < plan.racePassiveGroups[index].capacity then
+            for _, item in ipairs(match.Items) do
+                if item.Value == 0 and item.Requested then target, expectedValue = item, 1; break end
+            end
+        end
+        if target ~= nil then
+            if safeGetProperty(target.Item, "Enabled") ~= true or safeGetProperty(target.Item, "Blocked") ~= false then
+                return false, "racial-passive-option-disabled"
+            end
+            observation.commandName, observation.expectedValue, observation.groupIndex = target.Name, expectedValue, index
+            if not persist("before-toggle") then return false, "racial-passive-observation-write-failed" end
+            selection.ActionCount = selection.ActionCount + 1
+            selection.ActionPending = { Group = index, Name = target.Name, ExpectedValue = expectedValue }
+            local executed, commandError = executeCommand(creation, "TogglePassive", target.Item)
+            if not executed then
+                selection.ActionPending = nil
+                selection.CommandFailed = "racial-passive-" .. commandError
+                return false, selection.CommandFailed
+            end
+            return false, "racial-passive-command-pending"
+        end
+    end
+    return false, "racial-passive-completion-pending"
+end
+
 local function captureBackgroundUi(creation, widget, creationPlan, arm, state)
     local flowPage = findNamedElement(widget, "flowPage")
     local tabs = findNamedElement(widget, "gameplayTabs")
@@ -1317,6 +1558,10 @@ local function captureBackgroundUi(creation, widget, creationPlan, arm, state)
     if creationPlan.racePassiveId then
         observation.racialPassiveSelection = { passiveId = creationPlan.racePassiveId,
             verified = state.RacialPassiveSelection and state.RacialPassiveSelection.Verified == true }
+    end
+    if creationPlan.racePassiveGroups then
+        observation.racialPassiveGroupsSelection = { groups = #creationPlan.racePassiveGroups,
+            verified = state.RacialPassiveGroups and state.RacialPassiveGroups.Verified == true }
     end
     if observation.name.error ~= nil or observation.description.error ~= nil then
         state.BackgroundSample = nil
@@ -1537,6 +1782,25 @@ local function injectRawEscape()
     end)
 end
 
+-- SE v33 renders Noesis in parallel with Lua and runs Ext.UI.Defer callbacks at the start of
+-- the next UI update, the only point where Noesis objects may be read or written safely.
+-- SE v32 has no Defer and no parallel rendering, so the step runs in place there.
+local function createUiDispatch()
+    local deferred = Ext.UI ~= nil and type(Ext.UI.Defer) == "function"
+    local dispatch = { Mode = deferred and "deferred" or "direct" }
+    function dispatch.Run(callback)
+        if not deferred then
+            callback()
+            return true
+        end
+        return pcall(Ext.UI.Defer, callback)
+    end
+    if Ext.Utils ~= nil and type(Ext.Utils.Print) == "function" then
+        pcall(Ext.Utils.Print, "[BG3 In-Game Harness] Character creation UI steps run " .. dispatch.Mode)
+    end
+    return dispatch
+end
+
 local function startCharacterCreationAutomation(arm, command)
     local allowedPhases = {
         ["main-menu"] = true,
@@ -1568,6 +1832,8 @@ local function startCharacterCreationAutomation(arm, command)
         DiagnosticsWritten = false,
         TutorialPromptHandled = false,
         TutorialPromptCleared = false,
+        -- A new Lua state in this phase means that the creation screen was already unloaded.
+        CampaignLeft = initialPhase == "campaign-starting",
         PhaseStartedAt = nil,
         LastPhaseErrorCode = nil,
         LastPhaseErrorMessage = nil
@@ -1606,6 +1872,7 @@ local function startCharacterCreationAutomation(arm, command)
         local entering = state.Phase ~= phase or state.PhaseStartedAt == nil
         if entering then
             state.PhaseStartedAt = monotonicMilliseconds()
+            state.PhaseEnteredAt = state.PhaseStartedAt
             state.LastPhaseErrorCode = nil
             state.LastPhaseErrorMessage = nil
         end
@@ -1619,6 +1886,7 @@ local function startCharacterCreationAutomation(arm, command)
         })
     end
     setPhase(initialPhase)
+    local uiDispatch = createUiDispatch()
 
     local function resetMovieWindow()
         state.MovieObserved = false
@@ -1678,8 +1946,35 @@ local function startCharacterCreationAutomation(arm, command)
         return tostring(gameState) == "PrepareRunning" or tostring(gameState) == "StartLoading"
     end
 
+    -- Noesis objects of a page being torn down are dangling: walking them in StopLoading
+    -- closed BG3 inside findContextInVisual.
+    local UI_TEARDOWN_STATES = {
+        StopLoading = true, StartLoading = true, LoadLevel = true, LoadModule = true, LoadSession = true,
+        UnloadLevel = true, UnloadModule = true, UnloadSession = true, SwapLevel = true, LoadMenu = true,
+        Exit = true, Disconnect = true
+    }
+    local function isUiTeardownState()
+        if Ext.Utils == nil or type(Ext.Utils.GetGameState) ~= "function" then
+            return false
+        end
+        local read, gameState = pcall(Ext.Utils.GetGameState)
+        return read and UI_TEARDOWN_STATES[tostring(gameState)] == true
+    end
+
+    local function readGameState()
+        if Ext.Utils == nil or type(Ext.Utils.GetGameState) ~= "function" then return nil end
+        local read, gameState = pcall(Ext.Utils.GetGameState)
+        return read and gameState ~= nil and tostring(gameState) or nil
+    end
+
+    local function isMovieActive()
+        -- MovieUiActive is the latest UI widget observation, refreshed by every UI step.
+        return state.MovieEventActive or state.MovieUiActive or isCreationLoadingTransition()
+    end
+
+    -- Runs on the timer: the engine input queue belongs to the main thread.
     local function processMovieState(now)
-        local active = state.MovieEventActive or isMovieStateActive() or isCreationLoadingTransition()
+        local active = isMovieActive()
         if not active then
             if state.MovieObserved then
                 resetMovieWindow()
@@ -1720,98 +2015,157 @@ local function startCharacterCreationAutomation(arm, command)
         return true
     end
 
-    local poll
-    poll = function()
+    -- Runs on the timer, also while nothing updates the UI. Returns why the campaign stopped starting, or nil.
+    -- The videos of a start have their own limit in processMovieState.
+    local SETTLED_STATES = { Menu = true, Running = true, Paused = true }
+    local function findStartStall(now)
+        if state.CampaignStarted then return nil end
+        local phaseMs = now - (state.PhaseEnteredAt or now)
+        local gameState = readGameState()
+        if gameState == nil then return nil end
+        if gameState ~= state.GameState then state.GameState, state.GameStateSince = gameState, now end
+        local playable = gameState == "Running" or gameState == "Paused"
+        if state.Phase == "campaign-starting" then
+            if not playable then
+                state.CampaignLeft = true
+            elseif state.CampaignLeft then
+                state.CampaignStarted = true
+                return nil
+            elseif not isMovieActive() and phaseMs >= CAMPAIGN_LEAVE_TIMEOUT_MS then
+                return "BG3 was still on the creation screen " .. tostring(phaseMs)
+                    .. " ms after FinishCreating, without a message box"
+            end
+        end
+        if SETTLED_STATES[gameState] or isMovieActive() or now - state.GameStateSince < LOADING_STALL_TIMEOUT_MS then
+            return nil
+        end
+        return "BG3 stayed in the game state " .. gameState .. " for " .. tostring(now - state.GameStateSince)
+            .. " ms in phase " .. state.Phase
+    end
+
+    local messageBoxes = Ext.Require(ModuleUUID, "Client/MessageBoxes.lua")
+    local function captureStart(now, creation, box, known)
+        captureUiDiagnostics(arm, uiDispatch.Mode, {
+            Phase = state.Phase,
+            PhaseMs = now - (state.PhaseEnteredAt or now),
+            GameState = readGameState(),
+            MessageBox = box and messageBoxes.Describe(safeGetProperty, box, true) or nil,
+            ListedBox = known and known.Id or nil,
+            ClosedBoxes = state.ClosedBoxes or 0,
+            CreationStep = creation and tostring(safeGetProperty(creation, "CharacterCreationStep")) or nil,
+            CreationComplete = creation and tostring(safeGetProperty(creation, "IsCharacterComplete")) or nil,
+            CreationLocked = creation and tostring(safeGetProperty(creation, "IsLocked")) or nil
+        })
+    end
+
+    -- True while a message box holds the creation back. Healthy starts pay no extra search: the tutorial question is
+    -- looked for as soon as the creation page exists, and any other box only when a phase takes longer than they do.
+    local CREATION_PAGE_PHASES = { ["avatar-background"] = true, ["avatar-naming"] = true, guardian = true }
+    local function heldByMessageBox(now)
+        if state.CampaignLeft then return false end
+        local onPage = CREATION_PAGE_PHASES[state.Phase] == true
+        local creation = nil
+        if onPage then
+            creation = findDataContext("gui::DCCharacterCreation")
+            if creation ~= nil and state.CreationPageAt == nil then state.CreationPageAt = now end
+        end
+        local since = state.PhaseEnteredAt or now
+        if state.Phase == "avatar-background" and state.CreationPageAt ~= nil then
+            since = math.max(since, state.CreationPageAt)
+        end
+        local waitsForQuestion = creation ~= nil and not state.TutorialPromptCleared
+        if not waitsForQuestion and now - since < MESSAGE_BOX_PATIENCE_MS then return false end
+
+        creation = creation or findDataContext("gui::DCCharacterCreation")
+        local box = findDataContext(messageBoxes.Context)
+        if box == nil then
+            state.BoxDeadline = nil
+            if state.TutorialPromptHandled then
+                state.TutorialPromptHandled, state.TutorialPromptCleared = false, true
+            end
+            if state.Phase == "campaign-starting" and not state.LateStartCaptured then
+                state.LateStartCaptured = true
+                captureStart(now, creation, nil, nil)
+            end
+            return false
+        end
+
+        local seen = messageBoxes.Describe(safeGetProperty, box)
+        local known = messageBoxes.Identify(seen)
+        if state.BoxDeadline == nil then
+            -- After FinishCreating a start is already late when the first search happens.
+            local late = state.Phase == "campaign-starting" and not known
+            state.BoxDeadline = now + (late and 0 or MESSAGE_BOX_PATIENCE_MS)
+            if not known then captureStart(now, creation, box, known) end
+        end
+        if known and not state.TutorialPromptHandled then
+            local handled, commandError = chooseDontResetTutorials(box, creation)
+            if handled then
+                state.TutorialPromptHandled = true
+                state.ClosedBoxes = (state.ClosedBoxes or 0) + 1
+            else
+                waitForPhaseUi(
+                    "tutorial-prompt-dismiss-failed",
+                    "Could not choose Don't Reset in the tutorial prompt: " .. tostring(commandError)
+                )
+            end
+        end
+        if now >= state.BoxDeadline then
+            captureStart(now, creation, box, known)
+            fail(
+                "campaign-start-message-box",
+                "BG3 shows a message box in phase " .. state.Phase .. " that "
+                    .. (known and "did not close" or "the harness does not know and did not touch") .. ": "
+                    .. messageBoxes.Summary(seen)
+            )
+        end
+        return true
+    end
+
+    -- Every Noesis read and write of this poll runs here. SE v33 renders Noesis in parallel
+    -- with Lua: a SetProperty on gameplayTabs from a timer callback closed BG3 while the new
+    -- creation page was still being built.
+    local function uiStep()
         if state.Completed or state.Failing or state.Closing then
             return
         end
-        if not requireEngineAutoSaveSuppressed() then
-            fail(
-                "autosave-guard-lost",
-                "Character creation client could not keep engine autosaves disabled"
-            )
-            return
-        end
-        local finalizing = readServerFinalizing(arm)
-        if finalizing ~= nil then
-            state.Closing = true
-            local closedAt = epochMilliseconds() or finalizing.finalizingAtEpochMs
-            closedAt = math.max(
-                finalizing.finalizingAtEpochMs,
-                math.min(closedAt, arm.expiresAtEpochMs)
-            )
-            writeJsonWithRetry(runPath(arm.runId, "client-closed.json"), {
-                schemaVersion = PROTOCOL_VERSION,
-                runId = arm.runId,
-                scenarioId = arm.scenarioId,
-                status = "closed",
-                finalizingAtEpochMs = finalizing.finalizingAtEpochMs,
-                closedAtEpochMs = closedAt
-            }, function()
-                state.Completed = true
-            end)
-            return
-        end
-        if hasTerminalResult(arm) then
-            state.Completed = true
-            return
-        end
-        local epochNow = epochMilliseconds()
         local localNow = monotonicMilliseconds()
-        if epochNow == nil or localNow == nil or epochNow >= command.expiresAtEpochMs then
-            fail(
-                "character-creation-timeout",
-                "Character creation UI automation expired in phase " .. state.Phase
-            )
+        if localNow == nil then
+            return
+        end
+        -- The game state can change between the timer and the UI update.
+        if isUiTeardownState() and not state.MovieEventActive and not isCreationLoadingTransition() then
             return
         end
         if not state.DiagnosticsWritten then
-            state.DiagnosticsWritten = captureUiDiagnostics(arm)
+            state.DiagnosticsWritten = captureUiDiagnostics(arm, uiDispatch.Mode)
         end
-        if processMovieState(localNow) then
-            if not state.Completed and not state.Failing then
-                Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
-            end
+        state.MovieUiActive = isMovieStateActive()
+        if isMovieActive() then
             return
+        end
+        if state.MovieObserved then
+            resetMovieWindow()
+            state.PhaseStartedAt = localNow
         end
         if state.Phase ~= "campaign-starting"
             and state.PhaseStartedAt ~= nil
             and localNow - state.PhaseStartedAt >= phaseTimeoutMs()
         then
-            fail(
-                state.LastPhaseErrorCode or "character-creation-phase-timeout",
-                (state.LastPhaseErrorMessage or "Character creation UI did not become ready")
-                    .. " in phase " .. state.Phase
-            )
+            local message = (state.LastPhaseErrorMessage or "Character creation UI did not become ready")
+                .. " in phase " .. state.Phase
+            if state.Phase == "main-menu" or state.Phase == "difficulty"
+                or state.Phase == "avatar-background" and state.CreationPageAt == nil then
+                -- Nothing of the scenario was on screen yet.
+                fail("campaign-start-stalled", message .. " (" .. tostring(state.LastPhaseErrorCode or "no page") .. ")")
+            else
+                fail(state.LastPhaseErrorCode or "character-creation-phase-timeout", message)
+            end
             return
         end
 
-        if not state.TutorialPromptCleared
-            and (state.Phase == "avatar-background"
-                or state.Phase == "avatar-naming"
-                or state.Phase == "guardian")
-        then
-            local creation = findDataContext("gui::DCCharacterCreation")
-            if creation ~= nil then
-                local messageBox = findDataContext("ls.DCMessageBox")
-                if messageBox ~= nil then
-                    if not state.TutorialPromptHandled then
-                        local handled, commandError = chooseDontResetTutorials(messageBox, creation)
-                        if handled then
-                            state.TutorialPromptHandled = true
-                        else
-                            waitForPhaseUi(
-                                "tutorial-prompt-dismiss-failed",
-                                "Could not choose Don't Reset in the tutorial prompt: " .. tostring(commandError)
-                            )
-                        end
-                    end
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
-                    return
-                elseif state.TutorialPromptHandled then
-                    state.TutorialPromptCleared = true
-                end
-            end
+        if heldByMessageBox(localNow) then
+            return
         end
 
         if state.Phase == "avatar-background" then
@@ -1820,25 +2174,26 @@ local function startCharacterCreationAutomation(arm, command)
                 local panelReady, panelError = prepareRacialSelectionPanel(widget, command.creationPlan, state)
                 if not panelReady then
                     waitForPhaseUi(panelError, "Native race panel is not ready for racial passive selection")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                     return
                 end
                 local classSelected, classError = selectClass(creation, command.creationPlan, state)
                 if not classSelected then
                     waitForPhaseUi(classError, "Waiting for the requested parent class")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                     return
                 end
                 local speciesSelected, speciesError = selectSpecies(creation, command.creationPlan, state)
                 if not speciesSelected then
                     waitForPhaseUi(speciesError, "Requested race or subrace is not yet selected in Character Creation")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                     return
                 end
                 local passiveSelected, passiveError = selectRacePassive(creation, command.creationPlan, arm, state, false)
                 if not passiveSelected then
                     waitForPhaseUi(passiveError, "Requested racial passive is not yet selected in Character Creation")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
+                    return
+                end
+                local groupsSelected, groupsError = selectRacePassiveGroups(creation, command.creationPlan, arm, state, false)
+                if not groupsSelected then
+                    waitForPhaseUi(groupsError, "Requested racial passive groups are not yet selected in Character Creation")
                     return
                 end
                 local selected, selectionError = selectBackground(creation, command.creationPlan)
@@ -1853,7 +2208,6 @@ local function startCharacterCreationAutomation(arm, command)
                     if not captured then
                         waitForPhaseUi(captureError, "Native background tab text was not observed for "
                             .. command.creationPlan.backgroundName .. ": " .. tostring(captureError))
-                        Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                         return
                     end
                     local flowPage = findNamedElement(widget, "flowPage")
@@ -1903,25 +2257,26 @@ local function startCharacterCreationAutomation(arm, command)
                 local classSelected, classError = selectClass(creation, command.creationPlan, state)
                 if not classSelected then
                     waitForPhaseUi(classError, "Waiting for the requested parent class")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                     return
                 end
                 local speciesSelected, speciesError = selectSpecies(creation, command.creationPlan, state)
                 if not speciesSelected then
                     waitForPhaseUi(speciesError, "Requested species changed before avatar confirmation")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                     return
                 end
                 local passiveSelected, passiveError = selectRacePassive(creation, command.creationPlan, arm, state, true)
                 if not passiveSelected then
                     waitForPhaseUi(passiveError, "Requested racial passive changed before avatar confirmation")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
+                    return
+                end
+                local groupsSelected, groupsError = selectRacePassiveGroups(creation, command.creationPlan, arm, state, true)
+                if not groupsSelected then
+                    waitForPhaseUi(groupsError, "Requested racial passive groups changed before avatar confirmation")
                     return
                 end
                 local flowPage = findNamedElement(widget, "flowPage")
                 if flowPage == nil or safeGetProperty(flowPage, "SelectedIndex") ~= 3 then
                     waitForPhaseUi("naming-step-unavailable", "Character Creation did not enter the naming page")
-                    Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
                     return
                 end
                 local nameIsValid, nameError = validateCharacterName(creation)
@@ -1957,13 +2312,255 @@ local function startCharacterCreationAutomation(arm, command)
                 end
             end
         end
+    end
 
-        Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
+    local function runUiStep()
+        state.UiStepQueuedAt = nil
+        local ran, stepError = pcall(uiStep)
+        if not ran then
+            fail("ui-step-error", "Character creation UI step failed: " .. tostring(stepError))
+        end
+    end
+
+    local poll
+    poll = function()
+        if state.Completed or state.Failing or state.Closing then
+            return
+        end
+        if not requireEngineAutoSaveSuppressed() then
+            fail(
+                "autosave-guard-lost",
+                "Character creation client could not keep engine autosaves disabled"
+            )
+            return
+        end
+        local finalizing = readServerFinalizing(arm)
+        if finalizing ~= nil then
+            state.Closing = true
+            local closedAt = epochMilliseconds() or finalizing.finalizingAtEpochMs
+            closedAt = math.max(
+                finalizing.finalizingAtEpochMs,
+                math.min(closedAt, arm.expiresAtEpochMs)
+            )
+            writeJsonWithRetry(runPath(arm.runId, "client-closed.json"), {
+                schemaVersion = PROTOCOL_VERSION,
+                runId = arm.runId,
+                scenarioId = arm.scenarioId,
+                status = "closed",
+                finalizingAtEpochMs = finalizing.finalizingAtEpochMs,
+                closedAtEpochMs = closedAt
+            }, function()
+                state.Completed = true
+            end)
+            return
+        end
+        -- A session removes the channel of a run as soon as it read the result, which may happen between two polls.
+        -- Then only the arm of the next run tells that this one ended.
+        local currentArm = loadJson(ARM_PATH)
+        if hasTerminalResult(arm) or currentArm ~= nil and currentArm.runId ~= arm.runId then
+            state.Completed = true
+            return
+        end
+        local epochNow = epochMilliseconds()
+        local localNow = monotonicMilliseconds()
+        if epochNow == nil or localNow == nil or epochNow >= command.expiresAtEpochMs then
+            fail(
+                "character-creation-timeout",
+                "Character creation UI automation expired in phase " .. state.Phase
+                    .. (state.CampaignStarted and "; the campaign had started and its scenario did not finish" or "")
+            )
+            return
+        end
+        local stall = findStartStall(localNow)
+        if stall ~= nil then
+            fail("campaign-start-stalled", stall)
+            return
+        end
+        -- Creation loading videos still need their skip input; every other teardown waits.
+        if isUiTeardownState() and not state.MovieEventActive and not isCreationLoadingTransition() then
+            Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
+            return
+        end
+        -- One UI step at a time. The timer keeps running, so expiry, finalizing and the movie
+        -- skip are still handled when the UI does not update.
+        if state.UiStepQueuedAt == nil then
+            state.UiStepQueuedAt = localNow
+            if not uiDispatch.Run(runUiStep) then
+                state.UiStepQueuedAt = nil
+                fail("ui-dispatch-unavailable", "Could not queue the character creation UI step")
+                return
+            end
+        elseif localNow - state.UiStepQueuedAt >= UI_STEP_STALL_MS then
+            fail(
+                "ui-defer-stalled",
+                "The deferred character creation UI step queued "
+                    .. tostring(localNow - state.UiStepQueuedAt)
+                    .. " ms ago never ran, in phase " .. state.Phase
+            )
+            return
+        end
+        if state.Completed or state.Failing or state.Closing then
+            return
+        end
+        processMovieState(localNow)
+        if not state.Completed and not state.Failing then
+            Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
+        end
     end
 
     TestHarness.CharacterCreationAutomationStarted = true
     Ext.Timer.WaitForRealtime(UI_POLL_MS, poll)
-    return true
+    return true, function() return state.Completed end
+end
+
+local function writeMenuReturnStage(arm, stage, details)
+    return saveJson(runPath(arm.runId, "menu-return-" .. stage .. ".json"), {
+        schemaVersion = PROTOCOL_VERSION, runId = arm.runId, scenarioId = arm.scenarioId, status = stage,
+        observedAtEpochMs = epochMilliseconds(), details = details
+    })
+end
+
+-- Only a campaign that is discarded without saving may return to the main menu, and only once its run has ended.
+local function menuReturnRequested(arm)
+    local request = loadJson(runPath(arm.runId, "menu-return-request.json"))
+    return type(request) == "table" and request.schemaVersion == PROTOCOL_VERSION and request.runId == arm.runId
+        and request.scenarioId == arm.scenarioId and request.status == "requested"
+end
+
+-- In a loaded level the state machine lists no widget, so the pages are read from the canvas too.
+-- Breadth first, bounded, and never inside a page.
+local PAGE_READ_LIMIT = 200
+local function pageWidgets()
+    local widgets = activeWidgets()
+    local read, root = pcall(Ext.UI.GetRoot)
+    if not read or root == nil then return widgets end
+    local queue, index, budget = { root }, 1, PAGE_READ_LIMIT
+    while queue[index] ~= nil do
+        local object = queue[index]
+        index = index + 1
+        if typeName(object) == "ls.UIWidget" then
+            widgets[#widgets + 1] = object
+        else
+            local count = safeGetProperty(object, "VisualChildrenCount")
+            for child = 1, type(count) == "number" and math.min(count, budget) or 0 do
+                budget = budget - 1
+                local found, value = pcall(function() return object:VisualChild(child) end)
+                if found and value ~= nil then queue[#queue + 1] = value end
+            end
+        end
+    end
+    return widgets
+end
+
+-- The probe asks and answers in its own channel, once its result exists.
+local function probeReturnSignals(arm)
+    return {
+        Requested = function() return hasTerminalResult(arm) and menuReturnRequested(arm) end,
+        Expired = function()
+            local time = epochMilliseconds()
+            local currentArm = loadJson(ARM_PATH)
+            return time == nil or time >= arm.expiresAtEpochMs
+                or type(currentArm) ~= "table" or currentArm.runId ~= arm.runId
+        end,
+        Report = function(stage, details) return writeMenuReturnStage(arm, stage, details) end
+    }
+end
+
+-- The next arm continues a finished campaign's session only when it names that campaign as its predecessor, one
+-- position later, and is itself a campaign that is discarded. The server keeps the same rule for its fixture reload.
+local function continuesCampaignSession(nextArm, arm)
+    if not validateArm(nextArm) or type(nextArm.session) ~= "table" then return false end
+    local nextSession, session = nextArm.session, arm.session
+    return nextArm.runId ~= arm.runId
+        and nextArm.mode == "character-creation" and nextArm.savePolicy == "discard-campaign"
+        and nextSession.sessionId == session.sessionId and nextSession.launchRunId == session.launchRunId
+        and nextSession.position == session.position + 1 and nextSession.previousRunId == arm.runId
+end
+
+-- A session asks in the channel of the next run, which the runner opens only after it archived and removed the channel
+-- of the finished one. The answers are the ones a runtime session gives for its fixture reload.
+local function sessionReturnSignals(arm)
+    local nextArm = nil
+    local function answer(fileName, status, fields)
+        fields.schemaVersion, fields.runId, fields.scenarioId = PROTOCOL_VERSION, nextArm.runId, nextArm.scenarioId
+        fields.status = status
+        return saveJson(runPath(nextArm.runId, fileName), fields)
+    end
+    return {
+        Requested = function()
+            local current = loadJson(ARM_PATH)
+            if not continuesCampaignSession(current, arm) then return false end
+            local request = loadJson(runPath(current.runId, "reload-request.json"))
+            if request == nil then return false end
+            nextArm = current
+            if request.schemaVersion ~= PROTOCOL_VERSION or request.runId ~= current.runId
+                or request.scenarioId ~= current.scenarioId or request.sessionId ~= current.session.sessionId
+                or request.previousRunId ~= arm.runId or request.saveId ~= NEW_CAMPAIGN_SAVE_ID
+                or not isNonNegativeInteger(request.requestedAtEpochMs)
+                or request.requestedAtEpochMs < current.createdAtEpochMs
+                or request.requestedAtEpochMs >= current.expiresAtEpochMs then
+                return false, "invalid-reload-request"
+            end
+            return true
+        end,
+        Expired = function()
+            local time = epochMilliseconds()
+            local current = loadJson(ARM_PATH)
+            if time == nil then return true end
+            if nextArm ~= nil then
+                return time >= nextArm.expiresAtEpochMs or type(current) ~= "table" or current.runId ~= nextArm.runId
+            end
+            -- No arm at all is the moment between two positions. Any other arm took over the channel.
+            return time >= arm.expiresAtEpochMs + SESSION_RETURN_WATCH_MS
+                or current ~= nil and current.runId ~= arm.runId and not continuesCampaignSession(current, arm)
+        end,
+        Report = function(stage, details)
+            local written = writeMenuReturnStage(nextArm, stage, details)
+            if stage == "error" then
+                return answer("reload-error.json", "error", { error = { code = details.code,
+                    message = "The campaign did not return to the main menu: " .. tostring(details.reason)
+                        .. (details.messageBox and " (" .. details.messageBox.summary .. ")" or "")
+                        .. ". See menu-return-error.json" } })
+            end
+            return written and answer("reload-requested.json", "reloading", {
+                sessionId = nextArm.session.sessionId, previousRunId = arm.runId, saveId = nextArm.saveId,
+                acknowledgedAtEpochMs = math.max(nextArm.createdAtEpochMs,
+                    math.min(epochMilliseconds(), nextArm.expiresAtEpochMs))
+            })
+        end
+    }
+end
+
+local function startMenuReturn(signals, ended)
+    local dispatch = createUiDispatch()
+    local messageBoxes = Ext.Require(ModuleUUID, "Client/MessageBoxes.lua")
+    Ext.Require(ModuleUUID, "Client/MenuReturn.lua").Start({
+        Describe = function(box)
+            local seen = messageBoxes.Describe(safeGetProperty, box, true)
+            seen.summary = messageBoxes.Summary(seen)
+            return seen
+        end,
+        Read = safeGetProperty,
+        Widgets = pageWidgets,
+        FindContext = function(expectedType) return (findDataContext(expectedType)) end,
+        Execute = executeNoesisCommand,
+        Dispatch = dispatch.Run,
+        Now = function() return monotonicMilliseconds() or 0 end,
+        -- Escape is the default key of ToggleInGameMenu; the logical event is the alternative.
+        OpenMenu = function(attempt)
+            if attempt % 2 == 1 then return injectRawEscape() end
+            return injectLogicalInput("ToggleInGameMenu")
+        end,
+        AutoSaveSuppressed = requireEngineAutoSaveSuppressed,
+        Ended = ended,
+        Requested = signals.Requested,
+        Expired = signals.Expired,
+        TearingDown = function()
+            local read, gameState = pcall(Ext.Utils.GetGameState)
+            return not read or tostring(gameState) ~= "Running" and tostring(gameState) ~= "Paused"
+        end,
+        Report = signals.Report
+    })
 end
 
 local arm = loadJson(ARM_PATH)
@@ -1977,8 +2574,16 @@ then
     TestHarness.StartupBypassEnabled = enableStartupBypass(arm, now)
     if arm.mode == "character-creation" then
         local command = loadJson(runPath(arm.runId, "command.json"))
-        if validateCommand(command, arm) then
-            startCharacterCreationAutomation(arm, command)
+        local discarded = arm.savePolicy == "discard-campaign"
+        local probing = discarded and arm.menuReturnProbe == true
+        -- After the return of a probe, the startup bridge alone drives the menu and the second campaign.
+        if validateCommand(command, arm) and not (probing and menuReturnRequested(arm)) then
+            local started, ended = startCharacterCreationAutomation(arm, command)
+            if started and probing then
+                startMenuReturn(probeReturnSignals(arm), ended)
+            elseif started and discarded and type(arm.session) == "table" then
+                startMenuReturn(sessionReturnSignals(arm), ended)
+            end
         end
     end
 end

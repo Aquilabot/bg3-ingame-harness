@@ -1,0 +1,128 @@
+-- CastSpellFailed says nothing about its cause. BG3 publishes the reason in SpellCastFinishedEvent on
+-- the entity of the cast. From the first fixture of a scenario until its cleanup, every cast that ends
+-- with a reason is written to the log with what a refusal depends on, and the assertion or the error
+-- that fails afterwards carries the last reasons in its own text.
+local Refusals = { KEEP = 40, SHOWN = 3 }
+local run, installed = nil, false
+
+local function canonical(value) return Mods.BG3InGameHarness.EntityIdentity.Canonical(value) end
+local function round(value) return math.floor(value * 100 + 0.5) / 100 end
+-- 'CantCast' from the plain label or from SpellCastFailReason(CantCast).
+local function label(value)
+    local text = tostring(value)
+    return text:match("%((%w+)%)") or text
+end
+local function try(read)
+    local ok, value = pcall(read)
+    if ok then return value end
+    return nil
+end
+local function place(entity)
+    local at = entity.Transform.Transform.Translate
+    return { round(at[1]), round(at[2]), round(at[3]) }
+end
+
+local function target(row, from)
+    local entity = row.Target
+    local point = try(function() return { round(row.Position[1]), round(row.Position[2]), round(row.Position[3]) } end)
+    local value = { Target = try(function() return canonical(entity) end), Position = point }
+    local at = point or try(function() return place(entity) end)
+    if at and from then
+        value.Flat = round(math.sqrt((at[1] - from[1]) ^ 2 + (at[3] - from[3]) ^ 2))
+        value.Rise = round(at[2] - from[2])
+    end
+    return value
+end
+
+-- What the caster holds of each resource that the spell names, and its slots.
+local function resources(caster, costs)
+    local found = {}
+    for id, rows in pairs(caster.ActionResources.Resources) do
+        local name = Ext.StaticData.Get(id, "ActionResource").Name
+        if name == "SpellSlot" or costs:find(name, 1, true) then
+            local values = {}
+            for _, row in pairs(rows) do values[#values + 1] = tostring(row.Level) .. ":" .. tostring(row.Amount) end
+            table.sort(values)
+            found[name] = table.concat(values, " ")
+        end
+    end
+    return found
+end
+
+local function book(caster, spell)
+    local rows = {}
+    for _, entry in pairs(caster.SpellBook.Spells) do
+        if tostring(entry.Id.Prototype) == spell then
+            rows[#rows + 1] = label(entry.Id.SourceType) .. "/" .. label(entry.PrepareType)
+        end
+    end
+    return rows
+end
+
+local function note(handle, component)
+    local result = label(component.Result)
+    if result == "None" then return end
+    local cast = Ext.Entity.Get(handle)
+    local state = cast.SpellCastState
+    local caster, spell = state.Caster, tostring(state.SpellId.Prototype)
+    local who = canonical(caster)
+    local from = try(function() return place(caster) end)
+    local costs = try(function() return Ext.Stats.Get(spell).UseCosts end) or ""
+    local row = { Scenario = run.Scenario, Result = result, Spell = spell, Caster = who,
+        -- 0: BG3 refused the cast before it began. Any other: it cut a cast that was running.
+        Action = try(function() return tonumber(cast.ServerSpellCastState.StoryActionId) end),
+        Ms = Ext.Timer.MonotonicTime() - run.Since, From = from, Costs = costs,
+        Grant = try(function() return label(state.SpellId.SourceType) end),
+        Book = try(function() return book(caster, spell) end), Has = try(function() return resources(caster, costs) end),
+        Targets = {} }
+    try(function() for _, entry in pairs(state.Targets) do row.Targets[#row.Targets + 1] = target(entry, from) end end)
+    run.Rows[#run.Rows + 1] = row
+    Ext.Utils.Print("[BG3 In-Game Harness cast refused] " .. Ext.Json.Stringify(row))
+end
+
+local function listen()
+    if installed or Ext.Entity == nil or type(Ext.Entity.OnCreate) ~= "function" then return end
+    installed = true
+    Ext.Entity.OnCreate("SpellCastFinishedEvent", function(handle, _, component)
+        if run == nil or #run.Rows >= Refusals.KEEP then return end
+        local ok, failure = pcall(note, handle, component)
+        if not ok then Ext.Utils.PrintWarning("[BG3 In-Game Harness cast refused] unreadable: " .. tostring(failure)) end
+    end)
+end
+
+-- The last reasons, oldest first, or nil while BG3 refused nothing.
+local function reasons(rows)
+    if #rows == 0 then return nil end
+    local parts = {}
+    for index = math.max(1, #rows - Refusals.SHOWN + 1), #rows do
+        local row = rows[index]
+        parts[#parts + 1] = row.Result .. " " .. row.Spell .. " of " .. tostring(row.Caster) .. " action " .. tostring(row.Action)
+    end
+    return "BG3 ended " .. #rows .. " cast(s) with a reason: " .. table.concat(parts, "; ")
+end
+
+-- Watches the casts of one scenario until its cleanup.
+function Refusals.Watch(context, scenario)
+    local own = { Scenario = scenario, Rows = {}, Since = Ext.Timer.MonotonicTime() }
+    run = own
+    listen()
+    local assertion, failure = context.Assert, context.Error
+    if type(assertion) == "function" then
+        context.Assert = function(self, id, passed, message, expected, actual)
+            local told = passed == false and reasons(own.Rows) or nil
+            if told then actual = actual == nil and told or tostring(actual) .. " [" .. told .. "]" end
+            return assertion(self, id, passed, message, expected, actual)
+        end
+    end
+    if type(failure) == "function" then
+        context.Error = function(self, code, message)
+            local told = type(message) == "string" and reasons(own.Rows) or nil
+            -- The harness refuses a message of more than 4000 characters.
+            if told then message = message:sub(1, 3000) .. " [" .. told:sub(1, 900) .. "]" end
+            return failure(self, code, message)
+        end
+    end
+    context:Defer(function() if run == own then run = nil end end)
+end
+
+return Refusals

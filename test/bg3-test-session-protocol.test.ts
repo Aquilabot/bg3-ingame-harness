@@ -48,11 +48,23 @@ describe("session target", () => {
     expect(() => validateBg3SessionTarget(arm(session as Bg3TestArm["session"]))).toThrow();
   });
 
-  it("refuses a session block on character creation", () => {
-    expect(() => validateBg3SessionTarget(arm(
+  it("lets only a runtime arm ask for the reuse of its loaded world", () => {
+    const session = { sessionId: "s", position: 1, launchRunId: "run-2" };
+    expect(() => validateBg3SessionTarget(arm({ ...session, reuseWorld: true }))).not.toThrow();
+    expect(() => validateBg3SessionTarget(arm({ ...session, reuseWorld: false } as never))).toThrow("Only runtime arms");
+    expect(() => validateBg3SessionTarget(arm({ ...session, reuseWorld: true }, {
+      mode: "character-creation", savePolicy: "discard-campaign", saveId: "__new_campaign__",
+    }))).toThrow("Only runtime arms");
+  });
+
+  it("accepts a discarded campaign and refuses one that saves or probes the menu return", () => {
+    const creation = (overrides: Record<string, unknown>) => arm(
       { sessionId: "s", position: 1, launchRunId: "run-2" },
-      { mode: "character-creation", savePolicy: "discard-campaign", saveId: "__new_campaign__" },
-    ))).toThrow("Only runtime arms");
+      { mode: "character-creation", savePolicy: "discard-campaign", saveId: "__new_campaign__", ...overrides },
+    );
+    expect(() => validateBg3SessionTarget(creation({}))).not.toThrow();
+    expect(() => validateBg3SessionTarget(creation({ savePolicy: "create-test-fixture" }))).toThrow("Only arms that never save");
+    expect(() => validateBg3SessionTarget(creation({ menuReturnProbe: true }))).toThrow("Only arms that never save");
   });
 });
 

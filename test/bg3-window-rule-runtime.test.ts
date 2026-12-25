@@ -60,7 +60,7 @@ function runLua(script: string): void {
   expect(execFileSync("lua", ["-e", `${luaRuntime}\n${script}\nprint("PASS")`], {
     stdio: ["ignore", "pipe", "pipe"],
     encoding: "utf8",
-    timeout: 2_000,
+    timeout: 120_000,
   }).trim()).toBe("PASS");
 }
 

@@ -133,3 +133,16 @@ it("does not signal a reporter PID reused between discovery and the signal", asy
   })).resolves.toEqual([]);
   expect(f.signals).toEqual([]);
 });
+
+it("closes the dxdiag of this launch and leaves its CrashReporter when only dxdiag is asked for", async () => {
+  const f = fixture();
+  const command = "dxdiag.exe /dontskip /whql:off /64bit /x ../bin\\dxdiag.xml   ";
+  f.add(210, "dxdiag.exe", reaper.pid, "1210", command.replaceAll(" /", "\0/"), appEnvironment);
+  f.add(310, "dxdiag.exe", 400, "1310", command.replaceAll(" /", "\0/"), appEnvironment);
+  const closed = await terminateOwnedBg3CrashReporters({
+    reaper, game, reader: f.reader, waitUntil: immediately, helpers: ["dxdiag.exe"],
+    signal: (pid, value) => { f.signals.push(`${pid}:${value}`); f.remove(pid); },
+  });
+  expect(closed).toEqual([210]);
+  for (const pid of [200, 310]) expect(f.files.has(`/proc/${pid}/stat`)).toBe(true);
+});

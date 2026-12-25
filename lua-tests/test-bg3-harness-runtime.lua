@@ -197,6 +197,7 @@ local function createEnvironment(options)
             EntityIdentity = dofile(SERVER_ROOT .. "EntityIdentity.lua")
         }
     }
+    Mods.BG3InGameHarness.CastRefusals = dofile(SERVER_ROOT .. "CastRefusals.lua")
     Mods.BG3InGameHarness.RuntimeFixture = dofile(SERVER_ROOT .. "RuntimeFixture.lua")
     local Harness = dofile(HARNESS_PATH)
 
@@ -553,6 +554,21 @@ for _, outcome in ipairs({ "expired", "timeout", "finalizing", "guard-lost", "ti
     assert(environment.AutoSaveRequests() == 0, "Deferred start requested a save")
 end
 
+-- The second campaign of a menu return probe finds the result of the first one and runs nothing.
+for _, case in ipairs({ { Probe = true, Result = true, Timers = 0 }, { Probe = true, Timers = 1 }, { Result = true, Timers = 1 } }) do
+    local environment = createEnvironment()
+    local armed = creationArm("run-menu-return-arm", "discard-campaign")
+    armed.menuReturnProbe = case.Probe
+    environment.PutParsedFile(ARM_PATH, "ARM_MENU_RETURN", armed)
+    if case.Result then
+        environment.PutParsedFile("BG3InGameHarness/TestHarness/runs/run-menu-return-arm/result.json", "RESULT", {
+            schemaVersion = 2, runId = armed.runId, scenarioId = armed.scenarioId, status = "passed"
+        })
+    end
+    environment.SessionLoaded()
+    assert(environment.TimerCount() == case.Timers, "The menu return probe changed which session runs its scenario")
+end
+
 do
     local environment = createEnvironment()
     local runId = "run-before-cleanup-diagnostic"
@@ -599,9 +615,9 @@ do
     settled = true
     environment.RunLatestTimer()
     local result = assert(environment.SavedValue(runRoot .. "/result.json"))
-    assert(removed and result.error.code == "scenario-cleanup-error"
-        and result.error.message:find("item-timeout", 1, true)
-        and result.error.message:find("cleanup lookup failed", 1, true))
+    assert(removed and result.error.code == "item-timeout"
+        and result.error.message:find("^Timed out waiting for the owned item; the cleanup failed too, scenario%-cleanup%-error: ")
+        and result.error.message:find("cleanup lookup failed", 1, true), result.error.code .. ": " .. result.error.message)
     assert(environment.SavedValue(runRoot .. "/server-before-cleanup.json") == diagnostic
         and diagnostic.initialError.code == "item-timeout" and #diagnostic.assertions == 2,
         "Cleanup or late callbacks replaced the initial evidence")
@@ -753,7 +769,63 @@ do
     assert(environment.SavedValue(runRoot .. "/result.json").status == "failed")
 end
 
-for _, behavior in ipairs({ "settles", "timeout", "throws", "invalid", "timer-error", "scenario-error" }) do
+-- A scenario that fails right after a spawn: BG3 closes itself when the cleanup deletes a character
+-- between the tick that created it and the arrival of its stats (lua-tests/fixtures/creature-build.lua).
+-- FailAfter: ms from the last spawn to the error. Waits: the least and the most ms until the deletion.
+for name, row in pairs({
+    -- The first poll that saw the creature read hit points -1 of -1.
+    unbuilt = { FailAfter = 20, Waits = { 980, 1200 } },
+    -- The first creature is old, the second one new.
+    second = { Older = 5000, FailAfter = 0, Waits = { 1000, 1200 } },
+    -- More than a second to build, as in the slow frames after a load.
+    slow = { BuildMs = 1500, FailAfter = 20, Waits = { 1480, 1700 } },
+    old = { FailAfter = 2000, Waits = { 0, 0 } },
+    never = { Never = true, FailAfter = 0, Waits = { 3000, 3200 } },
+}) do
+    local runId = "run-young-" .. name
+    local runRoot = "BG3InGameHarness/TestHarness/runs/" .. runId
+    local environment = createEnvironment()
+    local CreatureBuild = dofile("lua-tests/fixtures/creature-build.lua")
+    local engine = CreatureBuild.Engine(row.BuildMs)
+    Mods.BG3InGameHarness.CreatureBuild = CreatureBuild()
+    local ids = { "33333333-3333-4333-8333-333333333331", "33333333-3333-4333-8333-333333333332" }
+    for key, value in pairs(engine.Osi) do Osi[key] = value end
+    Ext.Entity = { Get = engine.Entity }
+    Osi.GetPosition = function() return 0, 0, 0 end
+    Osi.FindValidPosition = function(x, y, z) return x, y, z end
+    Osi.CreateAt = function()
+        local id = table.remove(ids, 1)
+        engine.Create(id); engine.Creatures[id].Never = row.Never
+        return id
+    end
+    local running
+    local host = "11111111-1111-4111-8111-111111111111"
+    local function pass(ms) engine.Advance(ms); environment.SetEpochMilliseconds(2000 + engine.Now) end
+    environment.Harness.RegisterScenario({ Id = "example.runtime-mechanic", Mode = "runtime", SavePolicy = "never", Run = function(context)
+        running = context
+        local fixture = context:CreateFixture()
+        local place = { Template = "44444444-4444-4444-8444-444444444444", Offset = { 2, 0, 0 }, Radius = 1 }
+        fixture:SpawnNear(host, place)
+        if row.Older then pass(row.Older); fixture:SpawnNear(host, place) end
+    end })
+    environment.PutParsedFile(ARM_PATH, "ARM_YOUNG", arm(runId))
+    environment.PutParsedFile(runRoot .. "/command.json", "COMMAND_YOUNG", command(runId))
+    environment.SessionLoaded()
+    environment.RunLatestTimer()
+    pass(row.FailAfter)
+    local failed = engine.Now
+    running:Error("early-error", "The scenario failed right after a spawn")
+    while next(engine.Creatures) ~= nil and engine.Now - failed < 6000 do pass(100); environment.RunLatestTimer() end
+    assert(engine.Closed == nil, name .. ": " .. tostring(engine.Closed))
+    local waited = engine.Now - failed
+    assert(waited >= row.Waits[1] and waited <= row.Waits[2], name .. " waited " .. waited .. " ms before the deletion")
+    for _ = 1, 5 do if environment.SavedValue(runRoot .. "/result.json") == nil then environment.RunLatestTimer() end end
+    local result = environment.SavedValue(runRoot .. "/result.json")
+    assert(result and result.status == "error" and result.error.code == "early-error", name .. " lost the error of the scenario")
+end
+
+for _, behavior in ipairs({ "settles", "timeout", "throws", "invalid", "timer-error", "scenario-error", "slow", "slow-expiring",
+    "fault", "fault-after-error", "second-value" }) do
     local runId = "run-cleanup-barrier-" .. behavior
     local runRoot = "BG3InGameHarness/TestHarness/runs/" .. runId
     local environment = createEnvironment()
@@ -773,9 +845,10 @@ for _, behavior in ipairs({ "settles", "timeout", "throws", "invalid", "timer-er
                         error("timer unavailable")
                     end
                 end
-                return settled
+                if behavior == "second-value" then return settled, "not a fault" end
+                return settled, behavior:match("^fault") and { Fault = "a window nobody answered" } or nil
             end)
-            if behavior == "scenario-error" then
+            if behavior == "scenario-error" or behavior == "fault-after-error" then
                 context:Error("fixture-nesting-timeout", "Timed out waiting for the source bag owner")
             else context:Finish() end
         end
@@ -785,27 +858,74 @@ for _, behavior in ipairs({ "settles", "timeout", "throws", "invalid", "timer-er
     environment.SessionLoaded()
     environment.RunLatestTimer()
     assert(not removed, "Unsettled client task allowed fixture deletion")
-    if behavior == "settles" or behavior == "timeout" or behavior == "scenario-error" then
+    local polls = 0
+    if behavior == "settles" or behavior == "timeout" or behavior == "scenario-error" or behavior:match("^slow")
+        or behavior:match("^fault") or behavior == "second-value" then
         assert(environment.SavedValue(runRoot .. "/server-finalizing.json") == nil,
             "Client producer was closed before its task settled")
-        settled = behavior == "settles"
-        for _ = 1, 51 do
+        settled = behavior == "settles" or behavior:match("^fault") ~= nil or behavior == "second-value"
+        if behavior == "slow-expiring" then environment.SetEpochMilliseconds(command(runId).expiresAtEpochMs - 1000) end
+        for _ = 1, 210 do
             if environment.SavedValue(runRoot .. "/result.json") then break end
+            polls = polls + 1
+            -- The world's own Force Turn Based turn holds the exit for up to nine seconds.
+            if behavior:match("^slow") and polls == 90 then settled = true end
             environment.RunLatestTimer()
         end
+        if behavior == "timeout" then assert(polls > 190 and polls <= 205, "An unsettled barrier has no bound: " .. polls) end
+        if behavior == "slow-expiring" then assert(polls <= 55, "A barrier outlived its command: " .. polls) end
     end
     local result = environment.SavedValue(runRoot .. "/result.json")
     assert(result, "Cleanup barrier did not terminate")
-    if behavior == "settles" then
+    if behavior == "settles" or behavior == "slow" or behavior == "second-value" then
         assert(removed and result.status == "passed", "Closed task did not release cleanup")
+    elseif behavior:match("^fault") then
+        assert(removed and result.status == "error" and result.error.message:find("a window nobody answered", 1, true),
+            "A fault found while draining was lost or withheld the cleanup")
+        assert(result.error.code == (behavior == "fault" and "cleanup-found-fault" or "fixture-nesting-timeout"),
+            "A drained fault must keep the first error and leave the session usable: " .. result.error.code)
     else
-        assert(not removed and result.status == "error" and result.error.code == "scenario-cleanup-barrier-error",
+        local own = behavior == "scenario-error"
+        assert(not removed and result.status == "error"
+            and result.error.code == (own and "fixture-nesting-timeout" or "scenario-cleanup-barrier-error"),
             "Client cleanup failure deleted a potentially referenced fixture")
-        if behavior == "scenario-error" then
-            assert(result.error.message:find("fixture-nesting-timeout", 1, true)
-                and result.error.message:find("Timed out waiting for the source bag owner", 1, true),
-                "Cleanup barrier erased the original scenario failure")
+        if own then
+            assert(result.error.message:find("^Timed out waiting for the source bag owner; the cleanup failed too, scenario%-cleanup%-barrier%-error: ")
+                and result.error.message:find("preview closed", 1, true),
+                "The cleanup barrier hides the original scenario failure")
         end
+    end
+end
+
+-- Whatever fails in the cleanup, the result opens with what the scenario had failed for.
+for _, cleanup in ipairs({ "barrier", "callback", "check" }) do
+    for _, primary in ipairs({ "error", "assertions", "none" }) do
+        local runId = "run-primary-" .. cleanup .. "-" .. primary
+        local runRoot = "BG3InGameHarness/TestHarness/runs/" .. runId
+        local environment = createEnvironment()
+        environment.Harness.RegisterScenario({ Id = "example.runtime-mechanic", Mode = "runtime", SavePolicy = "never",
+            Run = function(context)
+                if cleanup == "barrier" then context:BeforeCleanup("turns", function() error("the clock is stuck") end)
+                elseif cleanup == "callback" then context:Defer(function() error("the clock is stuck") end)
+                else context:DeferCheck("turns", function() error("the clock is stuck") end) end
+                context:Assert("good", true, "Good"); context:Assert("bad-one", primary ~= "assertions", "One"); context:Assert("bad-two", primary ~= "assertions", "Two")
+                -- As long as an error may be: the cleanup still has to fit behind it.
+                if primary == "error" then context:Error("example-scenario-error", "the host moved" .. (" "):rep(20) .. ("x"):rep(3900)) else context:Finish() end
+            end })
+        environment.PutParsedFile(ARM_PATH, "ARM_PRIMARY", arm(runId))
+        environment.PutParsedFile(runRoot .. "/command.json", "COMMAND_PRIMARY", command(runId))
+        environment.SessionLoaded()
+        for _ = 1, 60 do
+            if environment.SavedValue(runRoot .. "/result.json") then break end
+            environment.RunLatestTimer()
+        end
+        local result = assert(environment.SavedValue(runRoot .. "/result.json"), runId .. " never ended")
+        local code = cleanup == "barrier" and "scenario-cleanup-barrier-error" or "scenario-cleanup-error"
+        assert(result.status == "error" and result.error.code == (primary == "error" and "example-scenario-error" or code), runId .. ": " .. result.error.code)
+        local opens = ({ error = "the host moved", assertions = "failed assertions: bad-one, bad-two; the cleanup failed too: ", none = "" })[primary]
+        assert(result.error.message:sub(1, #opens) == opens and #result.error.message <= 4000, runId .. ": " .. result.error.message)
+        assert(result.error.message:find("the clock is stuck", 1, true) and (primary ~= "error" or result.error.message:find("; the cleanup failed too, " .. code .. ": ", 1, true)),
+            runId .. " lost the failure of the cleanup")
     end
 end
 
@@ -840,7 +960,7 @@ for _, behavior in ipairs({ "settles", "timeout", "throws", "invalid" }) do
     assert(not pcall(heldContext.BeforeCleanup, heldContext, "late barrier", function() return true end),
         "A finalizing context accepted another barrier")
     settled = behavior == "settles"
-    for _ = 1, 60 do
+    for _ = 1, 210 do
         if environment.SavedValue(runRoot .. "/result.json") then break end
         environment.RunLatestTimer()
     end
@@ -980,7 +1100,16 @@ for _, finalizationPending in ipairs({ false, true }) do
         SavePolicy = "never",
         Run = function(context)
             scenarioContext = context
+            assert(context:OwnsActor(actor) == false, "A run without a fixture owns nobody")
             fixture = context:CreateFixture()
+            assert(context:OwnsActor(actor) == false, "The run owns an actor that no fixture made")
+            local owns, names = fixture.OwnsActor, fixture.OwnedCharacters
+            assert(#context:OwnedCharacters() == 0, "The run names a character that no fixture made")
+            fixture.OwnsActor = function(_, id) return id == actor end
+            fixture.OwnedCharacters = function() return { actor } end
+            assert(context:OwnsActor(actor) == true, "The run does not own what its fixture made")
+            assert(context:OwnedCharacters()[1] == actor, "The run does not name what its fixture made")
+            fixture.OwnsActor, fixture.OwnedCharacters = owns, names
             fixture:Boost(actor, boost, "HARNESS_TEST_FIXTURE", actor)
             context:Assert("fixture-active", boosted, "Active runtime fixture applied its setup")
             context:Finish()
@@ -1494,15 +1623,10 @@ do
         Id = "example.background-creation", Mode = "character-creation", SavePolicy = "discard-campaign",
         Run = function(context)
             requested, requestError = context:RequestTestSave()
-            assert(not pcall(context.BeforeCleanup, context, "barrier", function() return true end),
-                "A discard-campaign run acquired a pre-save barrier")
-            -- A discarded campaign never saves, so it may cast through a fixture; its cleanup
-            -- checks stay limited to runtime scenarios.
+            -- A discarded campaign never saves, so it may cast through a fixture.
             local created, fixture = pcall(context.CreateFixture, context)
             assert(created and type(fixture) == "table" and type(fixture.CastSpell) == "function",
                 "A discard-campaign run could not obtain a fixture: " .. tostring(fixture))
-            assert(not pcall(context.DeferCheck, context, "check", function() return true end),
-                "A discard-campaign run acquired a runtime cleanup check")
             context:Assert("creation-valid", true, "Creation fixture is valid")
             context:Finish()
         end
@@ -1518,6 +1642,46 @@ do
         .. tostring(result and result.error and result.error.code))
     assert(environment.SavedValue(runRoot .. "/save-intent.json") == nil, "A discard-campaign run published a save intent")
     assert(environment.AutoSaveRequests() == 0, "A discard-campaign run executed AutoSave")
+end
+
+-- A turn or a granted spell in a discarded campaign is undone like in a runtime run: the
+-- barrier comes before the compensations, the check after them, and neither can be ignored.
+for _, behavior in ipairs({ "settles", "holds-the-turn", "keeps-the-spell" }) do
+    local runId = "run-discard-cleanup-" .. behavior
+    local runRoot = "BG3InGameHarness/TestHarness/runs/" .. runId
+    local environment = createEnvironment()
+    local inTurn, granted, heldContext = true, true, nil
+    environment.Harness.RegisterScenario({
+        Id = "example.background-creation", Mode = "character-creation", SavePolicy = "discard-campaign",
+        Run = function(context)
+            heldContext = context
+            context:BeforeCleanup("avatar left its turn", function()
+                assert(granted, "The fixture was undone before the turn ended")
+                return not inTurn
+            end)
+            context:Defer(function() granted = behavior == "keeps-the-spell" end)
+            context:DeferCheck("spell removed", function() return not granted end)
+            context:Assert("creation-valid", true, "Creation fixture is valid")
+            context:Finish()
+        end
+    })
+    environment.PutParsedFile(ARM_PATH, "ARM_DISCARD_CLEANUP", creationArm(runId, "discard-campaign", { "creation-valid" }))
+    environment.PutParsedFile(runRoot .. "/command.json", "COMMAND_DISCARD_CLEANUP",
+        creationCommand(runId, "discard-campaign", { "creation-valid" }))
+    environment.SessionLoaded(); environment.RunLatestTimer()
+    assert(granted and environment.SavedValue(runRoot .. "/result.json") == nil, "The run ended inside its turn")
+    assert(not pcall(heldContext.DeferCheck, heldContext, "late check", function() return true end),
+        "A finalizing context accepted another check")
+    inTurn = behavior == "holds-the-turn"
+    for _ = 1, 250 do
+        if environment.SavedValue(runRoot .. "/result.json") then break end
+        environment.RunLatestTimer()
+    end
+    local result = assert(environment.SavedValue(runRoot .. "/result.json"), behavior .. " never persisted a result")
+    local expected = ({ ["holds-the-turn"] = "scenario-cleanup-barrier-error", ["keeps-the-spell"] = "scenario-cleanup-error" })[behavior]
+    assert(result.status == (expected and "error" or "passed") and (result.error and result.error.code) == expected,
+        behavior .. ": " .. tostring(result.error and result.error.code))
+    assert(environment.AutoSaveRequests() == 0, "A discarded campaign saved")
 end
 
 -- The discard policy belongs to the new campaign only; arm, command and registration must agree.
@@ -2458,6 +2622,86 @@ for _, malformed in ipairs({ "arm", "command" }) do
     if malformed == "arm" then assert(environment.TimerCount() == 0)
     else environment.RunLatestTimer(); assert(environment.SavedValue(runRoot .. "/result.json").error.code == "invalid-command") end
 end
+-- Several racial passives in two native selectors told apart by capacity.
+local function passiveGroups()
+    local eight = {}
+    for index = 1, 8 do eight[index] = "EX_Trait" .. index end
+    return { { capacity = 8, passiveIds = eight }, { capacity = 1, passiveIds = { "EX_Extra" } } }
+end
+for _, outcome in ipairs({ "match", "order", "capacity", "missing-arm", "missing-command", "extra-id" }) do
+    local environment, called = createEnvironment(), false
+    local runId = "run-server-race-passive-groups-" .. outcome
+    environment.Harness.RegisterScenario({ Id = "example.background-creation", Mode = "character-creation", SavePolicy = "create-test-fixture",
+        Run = function(context)
+            called = true
+            local plan = context:GetCreationPlan()
+            assert(plan.racePassiveGroups[1].capacity == 8 and plan.racePassiveGroups[1].passiveIds[8] == "EX_Trait8")
+            assert(plan.racePassiveGroups[2].passiveIds[1] == "EX_Extra" and plan.racePassiveId == nil)
+            plan.racePassiveGroups[1].passiveIds[1] = "mutated"
+            assert(context:GetCreationPlan().racePassiveGroups[1].passiveIds[1] == "EX_Trait1",
+                "Race passive groups getter retained a mutable alias")
+            context:Assert("race-passive-plan", true, "Exact authorized race passive groups reached the server")
+            context:Finish()
+        end })
+    local selectedArm = creationArm(runId, nil, { "race-passive-plan" })
+    local selectedCommand = creationCommand(runId, nil, { "race-passive-plan" })
+    for _, candidate in ipairs({ selectedArm, selectedCommand }) do
+        candidate.creationPlan.raceUuid, candidate.creationPlan.racePassiveGroups = ELF, passiveGroups()
+    end
+    local groups = selectedCommand.creationPlan.racePassiveGroups
+    if outcome == "order" then groups[1].passiveIds[1], groups[1].passiveIds[2] = groups[1].passiveIds[2], groups[1].passiveIds[1]
+    elseif outcome == "capacity" then groups[2], groups[1] = groups[1], groups[2]
+    elseif outcome == "missing-arm" then selectedArm.creationPlan.racePassiveGroups = nil
+    elseif outcome == "missing-command" then selectedCommand.creationPlan.racePassiveGroups = nil
+    elseif outcome == "extra-id" then groups[2].passiveIds[1] = "EX_Other" end
+    local runRoot = "BG3InGameHarness/TestHarness/runs/" .. runId
+    environment.PutParsedFile(ARM_PATH, "ARM_RACE_PASSIVE_GROUPS", selectedArm)
+    environment.PutParsedFile(runRoot .. "/command.json", "COMMAND_RACE_PASSIVE_GROUPS", selectedCommand)
+    environment.SessionLoaded(); environment.RunLatestTimer()
+    assert(called == (outcome == "match"), "Server accepted mismatched race passive groups: " .. outcome)
+    if not called then assert(environment.SavedValue(runRoot .. "/result.json").error.code == "invalid-command") end
+end
+for index, mutate in ipairs({
+    function(plan) plan.raceUuid = nil end,
+    function(plan) plan.racePassiveId = "EX_Single" end,
+    function(plan) plan.racePassiveGroups = {} end,
+    function(plan) plan.racePassiveGroups[1].capacity = 10 end,
+    function(plan) plan.racePassiveGroups[1].passiveIds[8] = nil end,
+    function(plan) plan.racePassiveGroups[1].passiveIds[2] = "EX_Trait1" end,
+    function(plan) plan.racePassiveGroups[2].passiveIds[1] = "EX_Trait1" end,
+    function(plan) plan.racePassiveGroups[2].capacity = 8 end,
+    function(plan) plan.racePassiveGroups[2].passiveIds[1] = "EX-Bad" end,
+    function(plan) plan.racePassiveGroups[2].order = 1 end,
+    function(plan) plan.racePassiveGroups[3] = { capacity = 2, passiveIds = { "EX_X", "EX_Y" } } end,
+}) do
+    local environment = createEnvironment()
+    local runId = "run-invalid-race-passive-groups-" .. index
+    local selectedArm = creationArm(runId)
+    selectedArm.creationPlan.raceUuid, selectedArm.creationPlan.racePassiveGroups = ELF, passiveGroups()
+    mutate(selectedArm.creationPlan)
+    environment.PutParsedFile(ARM_PATH, "ARM_BAD_PASSIVE_GROUPS", selectedArm)
+    environment.SessionLoaded()
+    assert(environment.TimerCount() == 0, "Invalid race passive groups armed the server: case " .. index)
+end
+print("Server race passive groups: 17 cases passed")
+-- Only an active new campaign names its avatar, by the canonical form of its id.
+for _, creation in ipairs({ true, false }) do
+    local environment, context = createEnvironment(), nil
+    local avatar, runId = "00000000-0000-0000-0000-00000000000a", "run-created-avatar-" .. tostring(creation)
+    local policy = creation and "discard-campaign" or "never"
+    environment.Harness.RegisterScenario({ Id = creation and "example.background-creation" or "example.runtime-mechanic",
+        Mode = creation and "character-creation" or "runtime", SavePolicy = policy, Run = function(value) context = value end })
+    environment.PutParsedFile(ARM_PATH, "ARM_AVATAR", creation and creationArm(runId, policy) or arm(runId))
+    environment.PutParsedFile("BG3InGameHarness/TestHarness/runs/" .. runId .. "/command.json", "COMMAND_AVATAR",
+        creation and creationCommand(runId, policy) or command(runId))
+    environment.SessionLoaded(); environment.RunLatestTimer()
+    assert(not pcall(context.SetCreatedAvatar, context, "nobody") and context.CreatedAvatar == nil, "An avatar without an id was named")
+    assert(pcall(context.SetCreatedAvatar, context, "Human_Player_" .. avatar) == creation, "The avatar belongs to a new campaign only")
+    assert(context.CreatedAvatar == (creation and avatar or nil), "The avatar lost its canonical id")
+    context:Finish()
+    assert(not pcall(context.SetCreatedAvatar, context, avatar), "A finished run named an avatar")
+end
+
 -- Context extensions add operations for one run but cannot replace the core methods.
 local function extensionEnvironment(runId, extend)
     local environment, context = createEnvironment(), nil

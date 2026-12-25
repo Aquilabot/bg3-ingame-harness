@@ -134,10 +134,19 @@ function scenario(value: unknown, index: number): Bg3TestScenarioDefinition {
       fail(`${label} character-creation scenarios must use savePolicy "create-test-fixture" or "discard-campaign"`);
     }
     const plan = object(launch.creationPlan, `${label}.launch.creationPlan`);
-    onlyKeys(plan, ["kind", "backgroundUuid", "backgroundName", "requiredTransitionModUuid", "classUuid", "raceUuid", "subRaceUuid", "racePassiveId"], `${label}.launch.creationPlan`);
+    onlyKeys(plan, ["kind", "backgroundUuid", "backgroundName", "requiredTransitionModUuid", "classUuid", "raceUuid", "subRaceUuid", "racePassiveId", "racePassiveGroups"], `${label}.launch.creationPlan`);
     if (plan.kind !== "background") fail(`${label}.launch.creationPlan.kind must be "background"`);
     const optional = (key: "classUuid" | "raceUuid" | "subRaceUuid" | "racePassiveId") =>
       plan[key] === undefined ? {} : { [key]: string(plan[key], `${label}.launch.creationPlan.${key}`) };
+    const racePassiveGroups = plan.racePassiveGroups === undefined ? {} : {
+      racePassiveGroups: array(plan.racePassiveGroups, `${label}.launch.creationPlan.racePassiveGroups`).map((entry, groupIndex) => {
+        const groupLabel = `${label}.launch.creationPlan.racePassiveGroups[${groupIndex}]`;
+        const group = object(entry, groupLabel);
+        onlyKeys(group, ["capacity", "passiveIds"], groupLabel);
+        if (typeof group.capacity !== "number") fail(`${groupLabel}.capacity must be a number`);
+        return { capacity: group.capacity, passiveIds: strings(group.passiveIds, `${groupLabel}.passiveIds`) };
+      }),
+    };
     return {
       ...base,
       ...pointer,
@@ -150,7 +159,7 @@ function scenario(value: unknown, index: number): Bg3TestScenarioDefinition {
           backgroundUuid: string(plan.backgroundUuid, `${label}.launch.creationPlan.backgroundUuid`),
           backgroundName: string(plan.backgroundName, `${label}.launch.creationPlan.backgroundName`),
           requiredTransitionModUuid: string(plan.requiredTransitionModUuid, `${label}.launch.creationPlan.requiredTransitionModUuid`),
-          ...optional("classUuid"), ...optional("raceUuid"), ...optional("subRaceUuid"), ...optional("racePassiveId"),
+          ...optional("classUuid"), ...optional("raceUuid"), ...optional("subRaceUuid"), ...optional("racePassiveId"), ...racePassiveGroups,
         },
       },
     };

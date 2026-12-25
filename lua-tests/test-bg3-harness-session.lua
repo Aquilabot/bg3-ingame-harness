@@ -1,12 +1,14 @@
 -- Session batching on the server: admission of session arms at SessionLoaded,
--- and the in-game fixture reload a finished session run performs for the next
--- arm of its own session. Runs without BG3, with doubles for Script Extender.
+-- and the in-game fixture reload a finished runtime run performs for the next
+-- arm of its own session. A finished campaign loads nothing. Runs without BG3,
+-- with doubles for Script Extender.
 local SERVER_ROOT = "mod/Mods/BG3InGameHarness_41d551b8-e0c1-4c12-8a29-1be03b5f9054/ScriptExtender/Lua/Server/"
 local HARNESS_PATH = SERVER_ROOT .. "TestHarness.lua"
 local ARM_PATH = "BG3InGameHarness/TestHarness/arm.json"
 local RUNS = "BG3InGameHarness/TestHarness/runs/"
 local SAVE_ID = "harness-fixture__AutoSave_0"
 local SCENARIO_ID = "example.runtime-mechanic"
+local CAMPAIGN_SCENARIO_ID = "example.background-discard"
 
 local function createEnvironment()
     local files = {}
@@ -74,17 +76,23 @@ local function createEnvironment()
         end
     }
     Mods = { BG3InGameHarness = { EntityIdentity = dofile(SERVER_ROOT .. "EntityIdentity.lua") } }
+    Mods.BG3InGameHarness.CastRefusals = dofile(SERVER_ROOT .. "CastRefusals.lua")
     Mods.BG3InGameHarness.RuntimeFixture = dofile(SERVER_ROOT .. "RuntimeFixture.lua")
     local Harness = dofile(HARNESS_PATH)
-    Harness.RegisterScenario({
-        Id = SCENARIO_ID,
-        Mode = "runtime",
-        SavePolicy = "never",
-        Run = function(context)
-            context:Assert("ran", true, "The scenario ran")
-            context:Finish()
-        end
-    })
+    for _, scenario in ipairs({
+        { SCENARIO_ID, "runtime", "never" },
+        { CAMPAIGN_SCENARIO_ID, "character-creation", "discard-campaign" }
+    }) do
+        Harness.RegisterScenario({
+            Id = scenario[1],
+            Mode = scenario[2],
+            SavePolicy = scenario[3],
+            Run = function(context)
+                context:Assert("ran", true, "The scenario ran")
+                context:Finish()
+            end
+        })
+    end
 
     local env = {}
     function env.Put(filePath, value)
@@ -144,13 +152,32 @@ local function arm(runId, position, previousRunId, overrides)
     return value
 end
 
+-- The same session arm for a new campaign that is discarded without saving.
+local function campaignArm(runId, position, previousRunId, overrides)
+    local value = arm(runId, position, previousRunId, {
+        scenarioId = CAMPAIGN_SCENARIO_ID,
+        mode = "character-creation",
+        savePolicy = "discard-campaign",
+        saveId = "__new_campaign__",
+        creationPlan = {
+            kind = "background",
+            backgroundUuid = "56c19b4a-f7b7-4aba-ba1f-0ade44a98560",
+            backgroundName = "Example Background",
+            requiredTransitionModUuid = "bdb30fae-00c7-4cdb-99d3-7c3e00b4380c"
+        }
+    })
+    for key, entry in pairs(overrides or {}) do value[key] = entry end
+    return value
+end
+
 local function command(armValue)
     return {
         schemaVersion = 2,
         runId = armValue.runId,
         scenarioId = armValue.scenarioId,
-        mode = "runtime",
-        savePolicy = "never",
+        mode = armValue.mode,
+        savePolicy = armValue.savePolicy,
+        creationPlan = armValue.creationPlan,
         saveId = armValue.saveId,
         requiredAssertionIds = armValue.requiredAssertionIds,
         createdAtEpochMs = armValue.createdAtEpochMs + 500,
@@ -365,10 +392,72 @@ test("a run outside any session never watches for reloads", function()
     assert(#env.LoadGameCalls() == 0, "a single run reloaded")
 end)
 
+-- Writes what the bridge and the client harness write while a campaign ends, then drains to the result.
+local function runCampaignToResult(env, armValue)
+    local runRoot = RUNS .. armValue.runId .. "/"
+    env.Put(ARM_PATH, armValue)
+    env.Put(runRoot .. "autosave-guard.json", guard(armValue))
+    env.Put(runRoot .. "command.json", command(armValue))
+    env.SetNow(armValue.createdAtEpochMs + 1000)
+    env.SessionLoaded()
+    env.Drain(5)
+    local finalizing = env.Get(runRoot .. "server-finalizing.json")
+    assert(finalizing ~= nil, "the campaign never finalized: " .. armValue.runId)
+    for _, name in ipairs({ "client-closed.json", "startup-closed.json" }) do
+        env.Put(runRoot .. name, {
+            schemaVersion = 2, runId = armValue.runId, scenarioId = armValue.scenarioId, status = "closed",
+            finalizingAtEpochMs = name == "client-closed.json" and finalizing.finalizingAtEpochMs or nil,
+            closedAtEpochMs = finalizing.finalizingAtEpochMs
+        })
+    end
+    env.Drain(20)
+    return env.Get(runRoot .. "result.json")
+end
+
+test("a finished campaign never loads a save, whatever the next arm asks", function()
+    local env = createEnvironment()
+    local result = runCampaignToResult(env, campaignArm("run-1", 1, nil))
+    assert(result ~= nil and result.status == "passed", "the campaign did not pass")
+    for index, second in ipairs({ campaignArm("run-2", 2, "run-1"), arm("run-3", 2, "run-1") }) do
+        env.Put(ARM_PATH, second)
+        env.Put(RUNS .. second.runId .. "/reload-request.json", request(second))
+        env.SetNow(second.createdAtEpochMs + 20)
+        env.Drain(5)
+        assert(#env.LoadGameCalls() == 0, "a campaign loaded a save for next arm " .. index)
+        assert(not env.Exists(RUNS .. second.runId .. "/reload-requested.json"),
+            "the server answered a request that belongs to the client")
+        assert(not env.Exists(RUNS .. second.runId .. "/reload-error.json"), "the server answered a campaign request")
+    end
+end)
+
+test("a new state admits a later campaign only with the acknowledgement of the return", function()
+    local second = campaignArm("run-2", 2, "run-1")
+    local env = createEnvironment()
+    env.Put(ARM_PATH, second)
+    env.Put(RUNS .. "run-2/autosave-guard.json", guard(second))
+    env.Put(RUNS .. "run-2/command.json", command(second))
+    env.SetNow(second.createdAtEpochMs + 100)
+    env.SessionLoaded()
+    env.Drain()
+    local refused = env.Get(RUNS .. "run-2/result.json")
+    assert(refused ~= nil and refused.error ~= nil and refused.error.code == "session-reload-unverified",
+        "an unacknowledged later campaign must be refused")
+
+    local admitted = createEnvironment()
+    admitted.Put(RUNS .. "run-2/reload-requested.json", {
+        schemaVersion = 2, runId = "run-2", scenarioId = CAMPAIGN_SCENARIO_ID, sessionId = "session-run-1",
+        previousRunId = "run-1", saveId = "__new_campaign__", status = "reloading",
+        acknowledgedAtEpochMs = second.createdAtEpochMs + 10
+    })
+    local result = runCampaignToResult(admitted, second)
+    assert(result ~= nil and result.status == "passed", "the acknowledged campaign did not run")
+end)
+
 local invalidTargets = {
-    { "a creation arm in a session", function(value)
-        value.mode = "character-creation"
-        value.savePolicy = "discard-campaign"
+    { "a campaign that saves in a session", function(value)
+        for key, entry in pairs(campaignArm("run-1", 1, nil, { savePolicy = "create-test-fixture" })) do
+            value[key] = entry
+        end
     end },
     { "a launch run naming another launch", function(value) value.session.launchRunId = "run-9" end },
     { "an unknown session field", function(value) value.session.extra = true end },
@@ -390,3 +479,6 @@ for _, case in ipairs(invalidTargets) do
 end
 
 print("BG3 harness session tests: " .. passed .. " passed")
+
+-- The same admission without a reload.
+dofile("lua-tests/bg3-harness-world-reuse.lua")

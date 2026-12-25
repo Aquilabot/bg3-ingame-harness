@@ -11,7 +11,12 @@ const procReader: Bg3ProcessIdentityReader = {
   listDirectory: (directory) => readdir(directory),
 };
 
+/** Script Extender starts CrashReporter after a crash. BG3 starts dxdiag at every launch to describe the machine. */
+export type Bg3LaunchHelper = "crashreporter.exe" | "dxdiag.exe";
+
 export interface Bg3CrashReporterTerminationOptions {
+  /** The helpers to close, CrashReporter alone by default. */
+  helpers?: readonly Bg3LaunchHelper[];
   /** The `reaper SteamLaunch AppId=1086940` recorded while the owned BG3 was alive. */
   reaper: LaunchedGame;
   /** The BG3 process this run launched and whose crash was detected. */
@@ -67,8 +72,10 @@ function isLaunchReaper(arguments_: readonly string[]): boolean {
     && arguments_.includes("AppId=1086940");
 }
 
-function isCrashReporter(arguments_: readonly string[]): boolean {
-  return executableName(arguments_[0]).toLowerCase() === "crashreporter.exe";
+function isHelper(arguments_: readonly string[], helpers: readonly Bg3LaunchHelper[]): boolean {
+  // Wine pads the command line of some processes with spaces.
+  const name = executableName(arguments_[0]).trim().toLowerCase();
+  return helpers.some((helper) => helper === name);
 }
 
 function startedNoLaterThan(left: string, right: string): boolean {
@@ -121,7 +128,7 @@ async function ownedCrashReporter(
   reader: Bg3ProcessIdentityReader,
 ): Promise<LaunchedGame | undefined> {
   const arguments_ = await readArguments(pid, reader);
-  if (arguments_ === undefined || !isCrashReporter(arguments_)) return undefined;
+  if (arguments_ === undefined || !isHelper(arguments_, options.helpers ?? ["crashreporter.exe"])) return undefined;
   const stat = await readStat(pid, reader);
   if (stat === undefined || !startedNoLaterThan(options.game.startTimeTicks, stat.startTimeTicks)) return undefined;
   try {
@@ -135,7 +142,7 @@ async function ownedCrashReporter(
   return confirmed?.startTimeTicks === stat.startTimeTicks ? { pid, startTimeTicks: stat.startTimeTicks } : undefined;
 }
 
-/** Lists Script Extender CrashReporter processes that provably belong to this launch. */
+/** Lists the helper processes that provably belong to this launch. */
 export async function findOwnedBg3CrashReporters(
   options: Bg3CrashReporterTerminationOptions,
 ): Promise<LaunchedGame[]> {
@@ -153,8 +160,8 @@ export async function findOwnedBg3CrashReporters(
 }
 
 /**
- * Closes the CrashReporter left by a crash of the owned BG3. It keeps the Steam
- * AppID session open, so Steam Cloud could otherwise never be restored. Returns
+ * Closes the CrashReporter or the hung dxdiag that the owned BG3 left behind. Either keeps
+ * the Steam AppID session open, so Steam Cloud could otherwise never be restored. Returns
  * the PIDs that were closed.
  */
 export async function terminateOwnedBg3CrashReporters(

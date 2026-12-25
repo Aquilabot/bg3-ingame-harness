@@ -22,11 +22,16 @@ import {
   Bg3TestTimeoutError,
   Bg3UnsafeStateError,
   type Bg3TestPlatform,
+  type Bg3SessionReuse,
   type Bg3TestDisplayMode,
   type LaunchedGame,
 } from "./platform.js";
+import { bg3CampaignNeverStarted } from "./campaign-start.js";
+import { followMenuReturn } from "./menu-return.js";
 import {
+  BG3_MAX_SCENARIOS_PER_LOAD,
   BG3_NEW_CAMPAIGN_SAVE_ID,
+  BG3_TEST_PROTOCOL_VERSION,
   Bg3TestProtocolError,
   parseBg3AutosaveGuard,
   parseBg3SaveIntentAck,
@@ -37,6 +42,8 @@ import {
   parseBg3TestClientReady,
   parseBg3TestModLoad,
   parseBg3TestResult,
+  type Bg3MenuReturnRequest,
+  type Bg3SessionReloadRequest,
   type Bg3TestArm,
   type Bg3TestCommand,
   type Bg3TestMode,
@@ -47,6 +54,8 @@ import {
 import {
   isProtectedBg3SaveId,
   isValidBg3RacePassiveId,
+  isValidBg3RacePassiveGroups,
+  type Bg3RacePassiveGroup,
   scenarioMode,
   scenarioSaveId,
   type Bg3ProtectedSaves,
@@ -54,8 +63,18 @@ import {
   type Bg3TestScenario,
   type Bg3TestScenarioCatalog,
 } from "./scenario-catalog.js";
+import { launchRunTimeoutMs } from "./runtime-budget.js";
 import { countBg3SaveLoads, inspectBg3SaveLoad, type Bg3SaveLoadCount } from "./network-log.js";
-import { armBg3SessionRunInPlace, waitForBg3SessionReload } from "./session.js";
+import {
+  armBg3SessionRunInPlace,
+  bg3SessionKey,
+  bg3SessionLoadStep,
+  bg3SessionStart,
+  waitForBg3CampaignClient,
+  waitForBg3SessionReload,
+  waitForBg3SessionReuse,
+  type Bg3SessionStart,
+} from "./session.js";
 import { createBg3BuiltinBridgeManager } from "./builtin-bridge.js";
 import { createBg3ModSettingsManager, type Bg3ModSettingsEntry } from "./mod-settings.js";
 import {
@@ -139,7 +158,7 @@ interface ActiveLaunch {
 }
 
 /**
- * One BG3 launch that runs several runtime scenarios. The launch run owns all
+ * One BG3 launch that runs several scenarios. The launch run owns all
  * shared state (lock, bridge, mod settings, Steam Cloud, display rule, engine
  * logs); later runs own only their arm, channel and command.
  */
@@ -151,25 +170,34 @@ interface SessionState {
   position: number;
   /** True once currentRunId was archived and its channel and arm removed. */
   released: boolean;
-  fixtureKey: string;
-  saveId: string;
-  expectedLsvSha256: string;
-  runs: Map<string, { position: number; scenarioId: string; previousRunId?: string }>;
+  key: string;
+  start: Bg3SessionStart;
+  /** Save loads this launch completed or was asked for. */
+  loads: number;
+  runs: Map<string, SessionRun>;
+}
+
+interface SessionRun {
+  position: number;
+  scenarioId: string;
+  previousRunId?: string;
+  /** Scenarios that had run on the load when this run asked to go on in it. */
+  scenariosSinceLoad?: number;
+  /** True once the game admitted it there. */
+  reused?: true;
+  /** What the game undid in that world first. */
+  restored?: string;
 }
 
 const SESSION_RELOAD_ACK_TIMEOUT_MS = 30_000;
-
-function sessionFixtureKey(scenario: Bg3TestScenario): string | undefined {
-  if (scenario.launch.kind !== "runtime") return undefined;
-  const fixture = scenario.launch.fixture;
-  return JSON.stringify([
-    fixture.id,
-    fixture.saveId,
-    fixture.expectedLsvSha256,
-    fixture.requiredMods.ordered.map((mod) => mod.uuid.toLowerCase()),
-    fixture.requiredMods.present.map((mod) => mod.uuid.toLowerCase()).sort(),
-  ]);
-}
+// The server normally writes its result within a second of the client error.
+export const BG3_NEVER_STARTED_GRACE_MS = 15_000;
+// Server/WorldBaseline.lua starts no restore after 12 s and gives up 5 s after the last one, so its answer always comes first.
+const SESSION_REUSE_ANSWER_TIMEOUT_MS = 30_000;
+// Client/MenuReturn.lua gives up after 45 s and reports why, so its answer always comes first.
+const SESSION_MENU_RETURN_ACK_TIMEOUT_MS = 60_000;
+// The client polls every 250 ms and closes on the first poll after the server finalized.
+const SESSION_CLIENT_CLOSE_TIMEOUT_MS = 10_000;
 
 async function copyRunChannel(source: string, destination: string): Promise<void> {
   const sourceMetadata = await stat(source);
@@ -592,6 +620,11 @@ export interface Bg3ResultWaitOptions {
   startupGraceMs: number;
   finalizingDiscoveryGraceMs: number;
   resultDrainMs: number;
+  /**
+   * Only for a new campaign: how long the server may take to turn the client error of a campaign that never started
+   * into its result. The client error is the result after that.
+   */
+  neverStartedGraceMs?: number;
   assertGameRunning(): Promise<void>;
   now(): number;
   sleep(durationMs: number): Promise<void>;
@@ -1615,6 +1648,15 @@ export async function waitForBg3ClientReady(
   );
 }
 
+/**
+ * How long the observed load order must stay the same. After a launch or a reload the startup bridge repeats its
+ * observation while the mods load. A reused world loads nothing, and its server state writes one observation before
+ * it answers the reuse, so a second one never comes.
+ */
+export function bg3ModLoadStabilityMs(run: { reused?: true } | undefined): number {
+  return run?.reused === true ? 0 : MOD_LOAD_STABILITY_MS;
+}
+
 export async function waitForBg3ModLoad(
   options: Bg3ModLoadWaitOptions,
 ): Promise<void> {
@@ -1783,6 +1825,29 @@ export async function waitForBg3Result(
   let pendingFallback: DeferredArtifact | undefined;
   let observedIntentId: string | undefined;
   let intentHandled = false;
+  let neverStartedAt: number | undefined;
+
+  // The client ends a campaign that does not start. The server that should report it may be missing or frozen in the
+  // same load, and then nothing else would come before the deadline.
+  const readNeverStarted = async (): Promise<string | undefined> => {
+    if (options.neverStartedGraceMs === undefined || finalizingObservedAt !== undefined) return undefined;
+    let artifact: Bg3ClientReadyFile | undefined;
+    try {
+      artifact = await options.readArtifact("client-error.json");
+    } catch {
+      return undefined;
+    }
+    if (artifact === undefined || artifact.size > options.maxBytes || !containsValidJson(artifact.contents)) return undefined;
+    let errorCode: string | undefined;
+    try {
+      errorCode = parseBg3TestResult(artifact.contents, expected).error?.code;
+    } catch {
+      return undefined;
+    }
+    if (!bg3CampaignNeverStarted(errorCode)) return undefined;
+    neverStartedAt ??= options.now();
+    return options.now() - neverStartedAt >= options.neverStartedGraceMs ? artifact.contents : undefined;
+  };
 
   const observeServerArtifact = async (
     name: "server-ready.json" | "server-finalizing.json",
@@ -1932,6 +1997,9 @@ export async function waitForBg3Result(
       serverObserved = true;
       lastServerError = error;
     }
+
+    const neverStarted = await readNeverStarted();
+    if (neverStarted !== undefined) return neverStarted;
 
     if (!serverObserved) {
       const fallback = await readFallback("client-error.json") ??
@@ -2218,8 +2286,17 @@ function creationPlanMatches(
     plan.racePassiveId === expected.racePassiveId &&
     (plan.racePassiveId === undefined ||
       (plan.raceUuid !== undefined && isValidBg3RacePassiveId(plan.racePassiveId))) &&
+    sameRacePassiveGroups(plan.racePassiveGroups, expected.racePassiveGroups) &&
     plan.requiredTransitionModUuid === expected.requiredTransitionModUuid
   );
+}
+
+// Exact order, capacity and ids: the arm, the command and the catalog must agree byte for byte.
+function sameRacePassiveGroups(actual: unknown, expected: readonly Bg3RacePassiveGroup[] | undefined): boolean {
+  if (expected === undefined) return actual === undefined;
+  return isValidBg3RacePassiveGroups(actual) && actual.length === expected.length &&
+    actual.every((group, index) =>
+      group.capacity === expected[index]!.capacity && sameStringArray(group.passiveIds, expected[index]!.passiveIds));
 }
 
 function sameStringArray(
@@ -2231,6 +2308,24 @@ function sameStringArray(
     actual.every((value, index) =>
       typeof value === "string" && value === expected[index]
     );
+}
+
+/** A command belongs to its arm when both name the same scenario and run, inside the arm's window. */
+function commandMatchesArm(
+  command: Bg3TestCommand,
+  arm: Bg3TestArm,
+  scenario: Bg3TestScenario,
+): boolean {
+  return wireTargetMatchesScenario(command, scenario) &&
+    arm.runId === command.runId &&
+    arm.scenarioId === command.scenarioId &&
+    arm.mode === command.mode &&
+    arm.saveId === command.saveId &&
+    arm.savePolicy === command.savePolicy &&
+    sameStringArray(command.requiredAssertionIds, arm.requiredAssertionIds) &&
+    creationPlanMatches(command, scenario) &&
+    command.createdAtEpochMs >= arm.createdAtEpochMs &&
+    command.expiresAtEpochMs <= arm.expiresAtEpochMs;
 }
 
 function wireTargetMatchesScenario(
@@ -2254,6 +2349,9 @@ function wireTargetMatchesScenario(
       target.requiredAssertionIds,
       scenario.requiredAssertionIds,
     ) &&
+    // Only a campaign that never saves may be left for the main menu.
+    (!("menuReturnProbe" in target) ||
+      (target.savePolicy === "discard-campaign" && target.menuReturnProbe === true)) &&
     creationPlanMatches(target, scenario)
   );
 }
@@ -2891,6 +2989,12 @@ export function createNodeBg3TestPlatform(
     }
   }
 
+  /** The game writes its files in place, so a partial write reads as absent. */
+  async function readCompleteRunArtifact(runId: string, name: string): Promise<string | undefined> {
+    const artifact = await readRunArtifact(runId, name);
+    return artifact === undefined || !containsValidJson(artifact.contents) ? undefined : artifact.contents;
+  }
+
   async function acknowledgeSaveIntent(intent: Bg3SaveIntent): Promise<void> {
     const launch = activeLaunch;
     const arm = armedRun;
@@ -3389,22 +3493,25 @@ export function createNodeBg3TestPlatform(
         `BG3 run ${launch.runId} failed save checks and process termination`,
       );
     }
-    // Script Extender's CrashReporter outlives a crashed BG3 inside the same
-    // Steam reaper and holds the AppID session open. Close only one that
-    // descends from this launch's reaper, and only after a detected crash.
+    // Two helpers can outlive BG3 inside the same Steam reaper and hold the AppID
+    // session open: Script Extender's CrashReporter after a detected crash, and the
+    // dxdiag that BG3 starts at every launch, which can hang. Close only
+    // those that descend from this launch's reaper.
     await record(async () => {
       if (launch.crashDump === undefined) {
         const crashDump = await engineLogArchives.get(launch.runId)?.crashObserved();
         if (crashDump !== undefined) launch.crashDump = crashDump;
       }
-      if (launch.crashDump === undefined || launch.launchReaper === undefined) return;
+      if (launch.launchReaper === undefined) return;
       const closed = await terminateOwnedBg3CrashReporters({
         reaper: launch.launchReaper,
         game: processIdentity,
+        helpers: launch.crashDump === undefined ? ["dxdiag.exe"] : ["crashreporter.exe", "dxdiag.exe"],
         waitUntil,
       });
       if (closed.length > 0) {
-        console.log(`Closed CrashReporter PID ${closed.join(", ")} left by the BG3 crash in ${launch.crashDump}`);
+        console.log(`Closed helper PID ${closed.join(", ")} left by BG3${
+          launch.crashDump === undefined ? "" : ` after the crash in ${launch.crashDump}`}`);
       }
     });
 
@@ -3990,10 +4097,20 @@ export function createNodeBg3TestPlatform(
         bg3HeadlessWindowRuleCleanupExpression(owner.runId),
       ]);
     }
+    // A session arms every run after the first under the lock of its launch.
+    const channels = new Set([owner.runId]);
     try {
       const raw = await readFile(armPath, "utf8");
-      const arm = JSON.parse(raw) as { runId?: unknown };
-      if (arm.runId === owner.runId) await rm(armPath, { force: true });
+      const arm = JSON.parse(raw) as {
+        runId?: unknown;
+        session?: { launchRunId?: unknown; previousRunId?: unknown };
+      };
+      if (arm.runId === owner.runId || arm.session?.launchRunId === owner.runId) {
+        for (const id of [arm.runId, arm.session?.previousRunId]) {
+          if (typeof id === "string" && /^run-[\w-]+$/.test(id)) channels.add(id);
+        }
+        await rm(armPath, { force: true });
+      }
     } catch (error) {
       if (
         !(isNodeError(error) && error.code === "ENOENT") &&
@@ -4002,7 +4119,7 @@ export function createNodeBg3TestPlatform(
         throw error;
       }
     }
-    await rm(runRoot(owner.runId), { recursive: true, force: true });
+    for (const id of channels) await rm(runRoot(id), { recursive: true, force: true });
   }
 
   /** Returns the run ID of an expired lock owner it recovered, if any. */
@@ -4216,8 +4333,10 @@ export function createNodeBg3TestPlatform(
         scenarioId: run.scenarioId,
         position: run.position,
         ...(run.previousRunId === undefined ? {} : { previousRunId: run.previousRunId }),
-        saveId: current.saveId,
-        expectedLsvSha256: current.expectedLsvSha256,
+        ...(run.reused === true ? { reused: true, scenariosSinceLoad: run.scenariosSinceLoad } : {}),
+        ...(run.reused === true && run.restored !== undefined ? { restored: run.restored } : {}),
+        saveId: current.start.saveId,
+        ...(current.start.kind === "fixture" ? { expectedLsvSha256: current.start.expectedLsvSha256 } : {}),
       }, null, 2)}\n`,
       { encoding: "utf8", flag: "wx", mode: 0o600 },
     );
@@ -4248,16 +4367,17 @@ export function createNodeBg3TestPlatform(
       if (
         scenario === undefined ||
         !wireTargetMatchesScenario(arm, scenario) ||
-        arm.timeoutMs !== scenario.timeoutMs
+        (arm.timeoutMs !== scenario.timeoutMs && arm.timeoutMs !== launchRunTimeoutMs(scenario))
       ) {
         throw new Error(
           `Refusing to arm disallowed ${arm.mode} save: ${arm.saveId}`,
         );
       }
-      const fixtureKey = sessionFixtureKey(scenario);
+      const start = bg3SessionStart(scenario);
+      const key = bg3SessionKey(scenario);
       if (arm.session !== undefined) {
         validateBg3SessionTarget(arm);
-        if (arm.session.position !== 1 || session !== undefined || fixtureKey === undefined) {
+        if (arm.session.position !== 1 || session !== undefined || start === undefined || key === undefined) {
           throw new Error("A BG3 session starts with exactly one launch run");
         }
       }
@@ -4278,16 +4398,16 @@ export function createNodeBg3TestPlatform(
         await writeJsonAtomically(armPath, arm);
         armedRun = arm;
         issuedCommand = undefined;
-        if (arm.session !== undefined && fixtureKey !== undefined && scenario.launch.kind === "runtime") {
+        if (arm.session !== undefined && start !== undefined && key !== undefined) {
           session = {
             sessionId: arm.session.sessionId,
             launchRunId: arm.runId,
             currentRunId: arm.runId,
             position: 1,
             released: false,
-            fixtureKey,
-            saveId: scenario.launch.fixture.saveId,
-            expectedLsvSha256: scenario.launch.fixture.expectedLsvSha256,
+            key,
+            start,
+            loads: bg3SessionLoadStep(start),
             runs: new Map([[arm.runId, { position: 1, scenarioId: arm.scenarioId }]]),
           };
         }
@@ -4473,6 +4593,17 @@ export function createNodeBg3TestPlatform(
       if (!(await pathExists(path.join(runRoot(runId), "result.json")))) {
         throw new Error(`Refusing to release BG3 session run ${runId} before its result exists`);
       }
+      if (current.start.kind === "new-campaign") {
+        await waitForBg3CampaignClient({
+          runId,
+          timeoutMs: SESSION_CLIENT_CLOSE_TIMEOUT_MS,
+          pollMs: FILE_POLL_MS,
+          now: Date.now,
+          sleep: async (durationMs) => wait(durationMs),
+          assertGameAlive: async () => assertLaunchRunning(launch, "BG3 exited after the finished campaign"),
+          readArtifact: async (name) => readCompleteRunArtifact(runId, name),
+        });
+      }
       const destination = path.join(workRoot, ".cache", "bg3-test-runs", runId);
       await archiveBg3LaunchEvidence(destination, [
         async () => copyRunChannel(runRoot(runId), destination),
@@ -4488,7 +4619,7 @@ export function createNodeBg3TestPlatform(
       issuedCommand = undefined;
     },
 
-    async armSessionRun(arm): Promise<void> {
+    async armSessionRun(arm, command, scenariosSinceLoad): Promise<void> {
       validateRunId(arm.runId);
       const current = session;
       const launch = activeLaunch;
@@ -4498,14 +4629,21 @@ export function createNodeBg3TestPlatform(
         !current.released ||
         launch === undefined ||
         launch.runId !== current.launchRunId ||
-        launch.mode !== "runtime" ||
+        launch.mode !== current.start.mode ||
         armedRun !== undefined ||
         scenario === undefined ||
         !wireTargetMatchesScenario(arm, scenario) ||
         arm.timeoutMs !== scenario.timeoutMs ||
         scenario.pointer !== undefined ||
-        sessionFixtureKey(scenario) !== current.fixtureKey ||
-        current.runs.has(arm.runId)
+        bg3SessionKey(scenario) !== current.key ||
+        current.runs.has(arm.runId) ||
+        (command !== undefined && !commandMatchesArm(command, arm, scenario)) ||
+        (scenariosSinceLoad !== undefined && (
+          arm.session?.reuseWorld !== true ||
+          !Number.isSafeInteger(scenariosSinceLoad) ||
+          scenariosSinceLoad < 1 ||
+          scenariosSinceLoad >= BG3_MAX_SCENARIOS_PER_LOAD
+        ))
       ) {
         throw new Error(`Refusing to arm ${arm.runId} into the live BG3 session`);
       }
@@ -4517,7 +4655,9 @@ export function createNodeBg3TestPlatform(
         position: current.position + 1,
         scenarioId: arm.scenarioId,
         previousRunId,
+        ...(scenariosSinceLoad === undefined ? {} : { scenariosSinceLoad }),
       });
+      const { start } = current;
       await armBg3SessionRunInPlace(
         arm,
         {
@@ -4525,7 +4665,8 @@ export function createNodeBg3TestPlatform(
           launchRunId: current.launchRunId,
           runId: current.currentRunId,
           position: current.position,
-          saveId: current.saveId,
+          start,
+          loads: current.loads,
         },
         bg3HeadlessQuarantineUntilEpochMs(arm.expiresAtEpochMs),
         Date.now(),
@@ -4552,12 +4693,11 @@ export function createNodeBg3TestPlatform(
               );
             }
           },
-          assertFixtureHash: async () => assertRuntimeFixtureLsvHash(
-            saveRoot,
-            current.saveId,
-            current.expectedLsvSha256,
-          ),
-          countLoads: async () => countLaunchSaveLoads(launch, current.saveId),
+          assertFixtureHash: async () => {
+            if (start.kind !== "fixture") throw new Error("A campaign session has no fixture save");
+            await assertRuntimeFixtureLsvHash(saveRoot, start.saveId, start.expectedLsvSha256);
+          },
+          countLoads: async () => countLaunchSaveLoads(launch, current.start.saveId),
           extendLock: async (untilEpochMs) => extendRunLockQuarantine(
             current.launchRunId,
             untilEpochMs,
@@ -4567,9 +4707,16 @@ export function createNodeBg3TestPlatform(
             await mkdir(path.join(harnessRoot, "runs"), { recursive: true });
             await mkdir(runRoot(nextRunId));
           },
+          writeCommand: async (nextCommand) => writeJsonAtomically(
+            path.join(runRoot(nextCommand.runId), "command.json"),
+            nextCommand,
+          ),
           writeArm: async (nextArm) => writeJsonAtomically(armPath, nextArm),
           writeReloadRequest: async (request) => writeJsonAtomically(
-            path.join(runRoot(request.runId), "reload-request.json"),
+            path.join(
+              runRoot(request.runId),
+              scenariosSinceLoad === undefined ? "reload-request.json" : "reuse-request.json",
+            ),
             request,
           ),
           removeArm: async (nextRunId) => removeArmOf(new Set([nextRunId])),
@@ -4577,12 +4724,13 @@ export function createNodeBg3TestPlatform(
             await rm(runRoot(nextRunId), { recursive: true, force: true });
           },
         },
+        command,
       );
       current.position += 1;
       current.currentRunId = arm.runId;
       current.released = false;
       armedRun = arm;
-      issuedCommand = undefined;
+      issuedCommand = command;
     },
 
     async waitForSessionReload(runId, timeoutMs): Promise<void> {
@@ -4602,24 +4750,76 @@ export function createNodeBg3TestPlatform(
       }
       await waitForBg3SessionReload({
         arm,
+        start: current.start,
+        loads: current.loads,
         timeoutMs,
-        acknowledgementTimeoutMs: SESSION_RELOAD_ACK_TIMEOUT_MS,
+        acknowledgementTimeoutMs: current.start.kind === "fixture"
+          ? SESSION_RELOAD_ACK_TIMEOUT_MS
+          : SESSION_MENU_RETURN_ACK_TIMEOUT_MS,
         pollMs: FILE_POLL_MS,
         now: Date.now,
         sleep: async (durationMs) => wait(durationMs),
         assertGameAlive: async () => assertLaunchRunning(
           launch,
-          "BG3 exited during the in-game fixture reload",
+          current.start.kind === "fixture"
+            ? "BG3 exited during the in-game fixture reload"
+            : "BG3 exited during the return to the main menu",
         ),
-        // The game writes these files in place; a partial write reads as absent.
-        readArtifact: async (name) => {
-          const artifact = await readRunArtifact(runId, name);
-          return artifact === undefined || !containsValidJson(artifact.contents)
-            ? undefined
-            : artifact.contents;
-        },
-        countLoads: async () => countLaunchSaveLoads(launch, current.saveId),
+        readArtifact: async (name) => readCompleteRunArtifact(runId, name),
+        countLoads: async () => countLaunchSaveLoads(launch, current.start.saveId),
       });
+      current.loads += bg3SessionLoadStep(current.start);
+    },
+
+    async waitForSessionReuse(runId, timeoutMs): Promise<Bg3SessionReuse> {
+      validateRunId(runId);
+      const current = session;
+      const launch = activeLaunch;
+      const arm = armedRun;
+      const run = current?.runs.get(runId);
+      if (
+        current === undefined ||
+        current.currentRunId !== runId ||
+        current.released ||
+        launch === undefined ||
+        launch.runId !== current.launchRunId ||
+        arm?.runId !== runId ||
+        arm.session?.previousRunId === undefined ||
+        run?.scenariosSinceLoad === undefined ||
+        run.reused === true
+      ) {
+        throw new Error(`Cannot wait for the world reuse of ${runId} outside the live BG3 session`);
+      }
+      const { sessionId, previousRunId } = arm.session;
+      const answer = await waitForBg3SessionReuse({
+        arm,
+        start: current.start,
+        loads: current.loads,
+        scenariosSinceLoad: run.scenariosSinceLoad,
+        timeoutMs: Math.min(timeoutMs, SESSION_REUSE_ANSWER_TIMEOUT_MS),
+        pollMs: FILE_POLL_MS,
+        now: Date.now,
+        sleep: async (durationMs) => wait(durationMs),
+        assertGameAlive: async () => assertLaunchRunning(launch, "BG3 exited during the world reuse"),
+        readArtifact: async (name) => readCompleteRunArtifact(runId, name),
+        countLoads: async () => countLaunchSaveLoads(launch, current.start.saveId),
+        requestReload: async () => writeJsonAtomically(
+          path.join(runRoot(runId), "reload-request.json"),
+          {
+            schemaVersion: BG3_TEST_PROTOCOL_VERSION,
+            runId,
+            scenarioId: arm.scenarioId,
+            sessionId,
+            previousRunId,
+            saveId: arm.saveId,
+            requestedAtEpochMs: Date.now(),
+          } satisfies Bg3SessionReloadRequest,
+        ),
+      });
+      const restored = answer.restored === undefined ? {} : { restored: answer.restored };
+      if (answer.status === "refused") return { reused: false, difference: answer.difference ?? "", ...restored };
+      Object.assign(run, { reused: true, ...restored });
+      return { reused: true, ...restored };
     },
 
     async recordSession(sessionId, record): Promise<void> {
@@ -4638,19 +4838,8 @@ export function createNodeBg3TestPlatform(
       const scenario = catalog.get(command.scenarioId);
       if (
         scenario === undefined ||
-        !wireTargetMatchesScenario(command, scenario) ||
-        armedRun?.runId !== command.runId ||
-        armedRun.scenarioId !== command.scenarioId ||
-        armedRun.mode !== command.mode ||
-        armedRun.saveId !== command.saveId ||
-        armedRun.savePolicy !== command.savePolicy ||
-        !sameStringArray(
-          command.requiredAssertionIds,
-          armedRun.requiredAssertionIds,
-        ) ||
-        !creationPlanMatches(command, scenario) ||
-        command.createdAtEpochMs < armedRun.createdAtEpochMs ||
-        command.expiresAtEpochMs > armedRun.expiresAtEpochMs
+        armedRun === undefined ||
+        !commandMatchesArm(command, armedRun, scenario)
       ) {
         throw new Error("Refusing to write a command that does not match the armed run");
       }
@@ -5021,7 +5210,7 @@ export function createNodeBg3TestPlatform(
       const arm = armedRun;
       if (
         launch === undefined ||
-        launch.runId !== runId ||
+        !launchServesRun(launch, runId) ||
         launch.mode !== "character-creation" ||
         arm === undefined ||
         arm.runId !== runId ||
@@ -5072,6 +5261,8 @@ export function createNodeBg3TestPlatform(
         launch,
         "builtin bridge restore during client startup",
       );
+      // The bridge drives the main menu after the return, so finalization restores it, as in the runtime lane.
+      if (arm.menuReturnProbe === true || arm.session !== undefined) return;
       await builtinBridge.restore(runId);
       launch.builtinBridgePrepared = false;
     },
@@ -5129,7 +5320,7 @@ export function createNodeBg3TestPlatform(
         expiresAtEpochMs: arm.expiresAtEpochMs,
         timeoutMs,
         pollMs: FILE_POLL_MS,
-        stabilityMs: MOD_LOAD_STABILITY_MS,
+        stabilityMs: bg3ModLoadStabilityMs(session?.runs.get(runId)),
         maxBytes: MAX_RESULT_BYTES,
         now: Date.now,
         sleep: async (durationMs) => wait(durationMs),
@@ -5268,6 +5459,7 @@ export function createNodeBg3TestPlatform(
         pollMs: FILE_POLL_MS,
         maxBytes: MAX_RESULT_BYTES,
         startupGraceMs: SERVER_RESULT_GRACE_MS,
+        ...(arm?.mode === "character-creation" ? { neverStartedGraceMs: BG3_NEVER_STARTED_GRACE_MS } : {}),
         finalizingDiscoveryGraceMs:
           launch !== undefined && launchServesRun(launch, runId)
             ? BG3_SERVER_FINALIZING_DISCOVERY_GRACE_MS
@@ -5295,6 +5487,37 @@ export function createNodeBg3TestPlatform(
       } finally {
         await driver?.close();
       }
+    },
+
+    async probeMenuReturn(runId, scenarioId, timeoutMs, onStage): Promise<void> {
+      validateRunId(runId);
+      const launch = activeLaunch;
+      const arm = armedRun;
+      if (
+        launch === undefined ||
+        launch.runId !== runId ||
+        launch.builtinBridgePrepared !== true ||
+        arm === undefined ||
+        arm.runId !== runId ||
+        arm.scenarioId !== scenarioId ||
+        arm.menuReturnProbe !== true ||
+        arm.savePolicy !== "discard-campaign" ||
+        !(await pathExists(path.join(runRoot(runId), "result.json")))
+      ) {
+        throw new Error("A menu return probe requires its own finished and discarded live campaign");
+      }
+      await assertLaunchRunning(launch, "BG3 exited before the menu return probe");
+      await assertOnlyActiveGameProcess(launch, "menu return probe");
+      const request: Bg3MenuReturnRequest = {
+        schemaVersion: 2, runId, scenarioId, status: "requested", requestedAtEpochMs: Date.now(),
+      };
+      await writeJsonAtomically(path.join(runRoot(runId), "menu-return-request.json"), request);
+      await followMenuReturn(arm, {
+        read: async (name) => (await readRunArtifact(runId, name))?.contents,
+        assertRunning: (message) => assertLaunchRunning(launch, message),
+        wait: () => wait(FILE_POLL_MS),
+        now: Date.now,
+      }, timeoutMs, onStage);
     },
 
     async terminateGame(processIdentity): Promise<void> {

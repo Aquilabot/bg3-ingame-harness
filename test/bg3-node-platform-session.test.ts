@@ -47,6 +47,7 @@ describe("node platform session methods", () => {
     await expect(platform.armSessionRun?.(laterArm())).rejects.toThrow("into the live BG3 session");
     await expect(platform.releaseSessionRun?.("run-1")).rejects.toThrow("not the finished run of the live BG3 session");
     await expect(platform.waitForSessionReload?.("run-2", 1_000)).rejects.toThrow("outside the live BG3 session");
+    await expect(platform.waitForSessionReuse?.("run-2", 1_000)).rejects.toThrow("outside the live BG3 session");
     // Cleanup of a run this platform never armed owns nothing.
     await expect(platform.cleanupRun("run-2")).resolves.toBeUndefined();
     expect(await harnessFiles(userRoot)).toEqual([]);

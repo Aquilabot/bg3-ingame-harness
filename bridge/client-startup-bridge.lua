@@ -59,6 +59,65 @@ local function isNonBlankString(value)
     return type(value) == "string" and value:match("^%s*$") == nil
 end
 
+-- A race may ask for several passives at once: at most two native selectors, told apart by
+-- capacity, each filled completely with distinct exact Stats ids (racePassiveGroups).
+local function isArrayOf(value, count)
+    if type(value) ~= "table" or #value ~= count then return false end
+    for key in pairs(value) do
+        if type(key) ~= "number" or key < 1 or key > count or key % 1 ~= 0 then return false end
+    end
+    return true
+end
+
+local function validateRacePassiveGroups(groups)
+    if type(groups) ~= "table" or #groups < 1 or #groups > 2 or not isArrayOf(groups, #groups) then return false end
+    local capacities, ids = {}, {}
+    for _, group in ipairs(groups) do
+        if type(group) ~= "table" then return false end
+        for key in pairs(group) do
+            if key ~= "capacity" and key ~= "passiveIds" then return false end
+        end
+        local capacity = group.capacity
+        if type(capacity) ~= "number" or capacity % 1 ~= 0 or capacity < 1 or capacity > 9 or capacities[capacity] then
+            return false
+        end
+        capacities[capacity] = true
+        if not isArrayOf(group.passiveIds, capacity) then return false end
+        for _, id in ipairs(group.passiveIds) do
+            if type(id) ~= "string" or #id > 150 or id:match("^[A-Za-z][A-Za-z0-9_]*$") == nil or ids[id] then
+                return false
+            end
+            ids[id] = true
+        end
+    end
+    return true
+end
+
+local function sameRacePassiveGroups(left, right)
+    if left == nil or right == nil then return left == nil and right == nil end
+    if #left ~= #right then return false end
+    for index, group in ipairs(left) do
+        local other = right[index]
+        if type(other) ~= "table" or group.capacity ~= other.capacity
+            or type(other.passiveIds) ~= "table" or #group.passiveIds ~= #other.passiveIds then return false end
+        for slot, id in ipairs(group.passiveIds) do
+            if other.passiveIds[slot] ~= id then return false end
+        end
+    end
+    return true
+end
+
+local function copyRacePassiveGroups(groups)
+    if groups == nil then return nil end
+    local copy = {}
+    for index, group in ipairs(groups) do
+        local ids = {}
+        for slot, id in ipairs(group.passiveIds) do ids[slot] = id end
+        copy[index] = { capacity = group.capacity, passiveIds = ids }
+    end
+    return copy
+end
+
 local CREATION_PLAN_KEYS = {
     kind = true,
     backgroundUuid = true,
@@ -67,6 +126,7 @@ local CREATION_PLAN_KEYS = {
     classUuid = true,
     subRaceUuid = true,
     racePassiveId = true,
+    racePassiveGroups = true,
     requiredTransitionModUuid = true
 }
 
@@ -89,6 +149,8 @@ local function validateCreationPlan(plan)
         and (plan.racePassiveId == nil or isUuid(plan.raceUuid)
             and type(plan.racePassiveId) == "string" and #plan.racePassiveId <= 150
             and plan.racePassiveId:match("^[A-Za-z][A-Za-z0-9_]*$") ~= nil)
+        and (plan.racePassiveGroups == nil or isUuid(plan.raceUuid) and plan.racePassiveId == nil
+            and validateRacePassiveGroups(plan.racePassiveGroups))
 end
 
 local function isNonNegativeInteger(value)
@@ -211,6 +273,7 @@ local function isMatchingCommand(command, arm)
         and command.creationPlan.classUuid == arm.creationPlan.classUuid
         and command.creationPlan.subRaceUuid == arm.creationPlan.subRaceUuid
         and command.creationPlan.racePassiveId == arm.creationPlan.racePassiveId
+        and sameRacePassiveGroups(command.creationPlan.racePassiveGroups, arm.creationPlan.racePassiveGroups)
         and command.creationPlan.requiredTransitionModUuid
             == arm.creationPlan.requiredTransitionModUuid
 end
@@ -1137,6 +1200,114 @@ local function start(arm, command, now)
     end
 end
 
+-- Probe of the return to the main menu, only for an arm with menuReturnProbe whose run ended and whose return was
+-- requested. This library loads again with every client Lua state, so each load continues from the written evidence:
+-- the main menu first, then one more new campaign up to its creation screen. Nothing is created or saved there.
+local function menuReturnRequested(arm)
+    if arm.menuReturnProbe ~= true or arm.savePolicy ~= "discard-campaign" then
+        return false
+    end
+    local request = loadJson(runPath(arm.runId, "menu-return-request.json"))
+    return type(request) == "table"
+        and request.schemaVersion == PROTOCOL_VERSION
+        and request.runId == arm.runId
+        and request.scenarioId == arm.scenarioId
+        and request.status == "requested"
+end
+
+local function observeMenuReturn(arm)
+    local function report(stage, details)
+        return saveJson(runPath(arm.runId, "menu-return-" .. stage .. ".json"), {
+            schemaVersion = PROTOCOL_VERSION,
+            runId = arm.runId,
+            scenarioId = arm.scenarioId,
+            status = stage,
+            observedAtEpochMs = epochMilliseconds(),
+            details = details
+        })
+    end
+    local startedAt = monotonicMilliseconds()
+    local loadOrder = Ext.Mod.GetLoadOrder()
+    local menuSeen = loadJson(runPath(arm.runId, "menu-return-menu.json")) ~= nil
+    local lastInputAt, inputs, gameStarted, difficultyConfirmed, done = nil, 0, false, false, false
+    local function details(gameState)
+        return { gameState = gameState, stateAgeMs = monotonicMilliseconds() - startedAt,
+            loadedMods = loadOrder and #loadOrder or 0, inputs = inputs }
+    end
+    local function skipVideo()
+        local current = monotonicMilliseconds()
+        if lastInputAt == nil or current - lastInputAt >= INPUT_INTERVAL_MS then
+            injectLogicalInput("SkipVideo")
+            injectRawEscape()
+            lastInputAt, inputs = current, inputs + 1
+        end
+    end
+    local function observe(gameState)
+        if isMovieStateActive() then
+            return skipVideo()
+        end
+        if menuSeen and gameState == "Running" then
+            if findDataContext("gui::DCCharacterCreation") ~= nil then
+                done = report("creation", details(gameState))
+            end
+            return
+        end
+        if gameState ~= "Menu" then
+            return
+        end
+        local settings, widget = findDataContext("gui::DCDMSettings")
+        if settings ~= nil then
+            if gameStarted and not difficultyConfirmed then
+                difficultyConfirmed = executeDifficultyCommand(settings, widget)
+            end
+            return
+        end
+        local menu = findDataContext("gui::DCMainMenu")
+        if menu ~= nil and not gameStarted then
+            if not menuSeen then
+                menuSeen = report("menu", details(gameState))
+            end
+            gameStarted = menuSeen and executeNoesisCommand(property(menu, "StartGameCommand"), nil)
+        end
+    end
+    local poll
+    poll = function()
+        local currentEpochMs = epochMilliseconds()
+        if done or currentEpochMs == nil or currentEpochMs >= arm.expiresAtEpochMs then
+            return
+        end
+        if not requireEngineAutoSaveSuppressed() then
+            report("error", { code = "autosave-guard-lost" })
+            return
+        end
+        local read, value = pcall(Ext.Utils.GetGameState)
+        local gameState = read and tostring(value) or "unreadable"
+        if gameState == "Menu" then
+            observe(gameState)
+        elseif gameState == "Running" then
+            -- The creation page may still be building; SE v33 reads Noesis safely only inside the UI update.
+            if type(Ext.UI.Defer) == "function" then
+                pcall(Ext.UI.Defer, function() if not done then observe(gameState) end end)
+            else
+                observe(gameState)
+            end
+        elseif gameState == "PrepareRunning" or gameState == "StartLoading" or gameState == "Movie" then
+            skipVideo()
+        end
+        Ext.Timer.WaitForRealtime(POLL_INTERVAL_MS, poll)
+    end
+    Ext.Timer.WaitForRealtime(POLL_INTERVAL_MS, poll)
+end
+
+-- Between two campaigns of a session no Lua state holds the switch, so the log keeps what the engine left in it.
+local function logInheritedAutoSaveSwitch(arm)
+    pcall(function()
+        Ext.Utils.Print("[BG3 harness startup bridge] CanAutoSave was " .. tostring(Ext.Utils.GetGlobalSwitches().CanAutoSave)
+            .. " when position " .. tostring(arm.session.position) .. " loaded in game state "
+            .. tostring(Ext.Utils.GetGameState()))
+    end)
+end
+
 local arm = loadJson(ARM_PATH)
 local now = epochMilliseconds()
 if isRuntimeArm(arm) and now ~= nil and now < arm.expiresAtEpochMs then
@@ -1160,11 +1331,18 @@ if isRuntimeArm(arm) and now ~= nil and now < arm.expiresAtEpochMs then
 elseif isCreationArm(arm) and now ~= nil and now < arm.expiresAtEpochMs then
     local command = loadJson(runPath(arm.runId, "command.json"))
     if isMatchingCommand(command, arm) and now < command.expiresAtEpochMs then
+        if type(arm.session) == "table" then
+            logInheritedAutoSaveSwitch(arm)
+        end
         if suppressEngineAutoSave() then
             writeAutoSaveGuard(arm, now, function(persisted)
                 if persisted and requireEngineAutoSaveSuppressed() then
                     writeModLoadObservation(arm, now)
-                    start(arm, command, now)
+                    if menuReturnRequested(arm) then
+                        observeMenuReturn(arm)
+                    else
+                        start(arm, command, now)
+                    end
                 end
             end)
         else

@@ -16,6 +16,8 @@ Scenarios are Lua functions that run in the game's server context. They make ass
 
 `example.runtime-smoke` passed inside BG3 on 2026-10-20 on the author's machine (Linux, Steam with Proton, Hyprland, headless display). Treat other setups as unsupported until someone tries them.
 
+`--reuse-world`, `--campaign-sessions`, `--probe-menu-return` and the message box handling come from a private project where they ran inside BG3. In the form this repository ships they have only run in the offline tests.
+
 ## Requirements
 
 - Baldur's Gate 3, Patch 8, installed through Steam (app 1086940).
@@ -103,20 +105,57 @@ To run several scenarios without paying a BG3 launch for each one:
 ```bash
 pnpm bg3:test --scenarios example.runtime-smoke,example.runtime-smoke
 pnpm bg3:test --scenarios-file ids.txt [--display headless|visible] [--max-session-runs 20] \
-  [--continue-after-fail] [--relaunch-after-crash]
+  [--continue-after-fail] [--relaunch-after-crash] [--reuse-world] [--campaign-sessions]
 ```
 
 `--scenarios-file` reads one ID per line and ignores blank lines and `#` comments. Repeated IDs run again, each as its own run. Unknown IDs or flags (including `--save`) exit with `2` before anything is touched.
 
-- **Grouping.** Runtime scenarios are grouped by fixture (ID, save ID, LSV hash and required mods), in order of first appearance, into sessions of at most `--max-session-runs` (default 20, at most 256). Each session is one BG3 launch. Character-creation scenarios and native pointer scenarios keep one launch each, through the same path as `--scenario`.
+- **Grouping.** Runtime scenarios are grouped by fixture (ID, save ID, LSV hash and required mods), in order of first appearance, into sessions of at most `--max-session-runs` (default 20, at most 256). Each session is one BG3 launch. Native pointer scenarios keep one launch each, through the same path as `--scenario`, and so do character-creation scenarios unless `--campaign-sessions` is given.
 - **Isolation.** Every run has its own run ID, arm, command, channel, cleanup barrier and assertions. Before each run after the first, the server Lua state of the previous run reloads the exact fixture save in game with the Osiris call `LoadGame`. The reload discards the world and both Script Extender Lua states; the startup bridge runs again in the new client state and suppresses autosave for the new run. A run starts only after the runner sees exactly one more `Load savegame request` for the fixture, and no other save, in the network log of this launch, and that load reaching a running client.
 - **What is still shared.** The BG3 process and its engine caches, the loaded mod list (written once per launch), the run lock, the disabled Steam Cloud transaction, the display rule and the engine logs. The launch run owns all of them and the session restores them once, after it closes BG3.
 - **Ending.** The first scenario that fails or errors, a crash, a reload that cannot be verified or an interruption ends the session: the runner closes the BG3 it launched, archives the last run with the launch evidence, restores shared state and stops the batch. Every scenario that did not start is printed as `NOT-RUN`. The exit code is `0` only when every scenario passed (`130` after an interruption).
-- **Triage lists.** With `--continue-after-fail`, a scenario that ends in `FAIL`, or in an error the scenario raised (for example `scenario-error` or `scenario-timeout`), does not end the session: its result is written after its cleanup, and the next position reloads the fixture as usual, after the runner checks again that the owned BG3 is alive with no crash dump. Errors the harness writes about itself (cleanup barrier errors, autosave guard, session, reload, producer and save-protocol errors), a crash, a missing or invalid result, an unverified reload and an interruption still end the session.
-- **Relaunch.** With `--relaunch-after-crash`, a session that ended early starts a new launch for the scenarios that never received a command, at most 3 times per batch. A run whose command was written keeps its result or error and is not run again. It never relaunches after an interruption, a finalization failure, a save change, or a load of any other save or an extra load.
+- **Triage lists.** With `--continue-after-fail`, a scenario that ends in `FAIL`, or in an error the scenario raised (for example `scenario-error` or `scenario-timeout`), does not end the session: its result is written after its cleanup, and the next position reloads the fixture as usual, after the runner checks again that the owned BG3 is alive with no crash dump. A failed cleanup (`scenario-cleanup-error`, `scenario-cleanup-barrier-error`) does not end the session either, because the reload replaces the world it left dirty. Errors the harness writes about itself (autosave guard, session, reload, producer and save-protocol errors), a crash, a missing or invalid result, an unverified reload and an interruption still end the session.
+- **Relaunch.** With `--relaunch-after-crash`, a session that ended early starts a new launch for the scenarios that never received a command. The batch stops after 3 relaunches in a row without one scenario that reached a verdict. A run whose command was written keeps its result or error and is not run again, except for the two retries described below. A single launch whose BG3 exited no longer ends the batch either, until 3 in a row do. It never relaunches after an interruption, a finalization failure, a save change, or a load of any other save or an extra load.
+- **Reused worlds.** With `--reuse-world`, a scenario may go on in the world the previous one left instead of reloading the save. See [Reusing the loaded world](#reusing-the-loaded-world).
+- **Campaign sessions.** With `--campaign-sessions`, scenarios that create a new campaign and discard it (`discard-campaign`) and need the same mods share one BG3. After each campaign the client opens the game menu, returns to the main menu, accepts only the prompt that leaves the campaign and starts the next one. It loads and saves nothing. If the return fails, the runner closes that BG3 and, with `--relaunch-after-crash`, plays the rest in a new one. Campaigns that create a test fixture keep their own launch.
+- **Campaigns that never started.** If BG3 stops on the way to the world (`campaign-start-message-box`, `campaign-start-stalled`, `movie-skip-timeout`, `ui-defer-stalled` or a client that never answers from the main menu), the scenario was not judged. The runner prints `NOT-STARTED` or `RETRY`, and with `--relaunch-after-crash` the scenario goes once more in another launch.
 - **Evidence.** Each run is archived under `.cache/bg3-test-runs/<runId>/` with a `session.json` (session, position, launch run, previous run). Each session writes `.cache/bg3-test-sessions/<sessionId>.json`.
 
+Each session run also prints `WORLD <id>: ...`, the world its result was taken in: `fresh load`, `new campaign`, or `reused after N since the load`.
+
 Before arming each later run, the runner checks again that the owned BG3 is alive and alone, that no save changed since the launch, that the fixture `.lsv` still has its catalog hash and that the previous load completed. It extends the lock quarantine and the display rule watchdog under the same owner, writes the new arm, and only then writes the reload request. The old server state reloads only for the next arm of its own session (same session, launch run and save, one position later, naming it as the previous run), only after its own result is persisted and only while autosave is disabled. A recreated server state never runs a session run that already started.
+
+### Reusing the loaded world
+
+```bash
+pnpm bg3:test --scenarios-file ids.txt --reuse-world --continue-after-fail --relaunch-after-crash
+```
+
+A reload is most of the cost of a short runtime scenario. With this flag the server reads the world right after each load (`world-baseline.json` in the run archive): party, position, health, statuses, passives, boosts, spells, resources, inventory, gold and level of each party member, the characters, items, surfaces and combats of the level, and what the mods save. After a scenario that ended cleanly it reads the world again and compares it with that first reading, never with the previous one, so small differences do not add up.
+
+- **Equal world.** The next scenario runs in it (`PASS world-reused`). At most 10 scenarios run on one load. `--max-session-runs` then counts save loads, not scenarios.
+- **Additions that can be undone exactly.** Items, temporary characters and surfaces that the load did not have are removed first, and the world has to pass the comparison again (`RESTORED world: ...`).
+- **Anything else** refuses the reuse and names the difference (`REFUSED world-reuse: ...`), and the next scenario reloads the save as usual. A fact that cannot be read refuses it too.
+- **A result that is not a pass in a reused world is no verdict.** The runner prints `RETRY`, repeats that scenario after a reload and counts only the second result.
+
+What mods save is part of the comparison. The `PersistentVars` of every loaded mod are read automatically, so a mod that changes them on its own while nothing happens will refuse every reuse. Script Extender cannot list mod variables, so name yours from your server bootstrap, and declare the saved tables that may be put back:
+
+```lua
+local harness = Mods.BG3InGameHarness
+harness.WorldBaseline.TrackModVariables(ModuleUUID, { "MyModVariable" })
+-- PersistentVars.Charges of the mod table MyMod may return to its value at the load.
+harness.WorldRestore.AllowSavedTable("MyMod", "Charges")
+```
+
+Allow a table only if your code reads it again on every use and keeps nothing beside it (locals, timers, subscriptions) that the old value would contradict. Pass `true` as third argument when your code holds a reference to the table: it is then restored in place, and only while it has the same nested tables. A table that names a creature or item that still exists is never put back.
+
+### Probing the return to the main menu
+
+```bash
+pnpm bg3:test --scenario mymod.new-campaign --probe-menu-return
+```
+
+Works with one `discard-campaign` scenario. After its result, the runner has the client leave the campaign and start creation again, and prints `PASS menu-return-confirming`, `-menu` and `-creation` with their times, or `FAIL menu-return`. Use it to check that `--campaign-sessions` can work on your setup.
 
 Run artifacts, including passing runs, are archived under `.cache/bg3-test-runs/<runId>/` with the new network, Gold and Script Extender logs, any crash dumps from that launch, and a manifest of sizes and SHA-256 hashes. `BG3_HARNESS_WORK_DIR` moves `.cache/`.
 
@@ -173,21 +212,35 @@ Catalog entry in `harness.config.json`:
 }
 ```
 
+`timeoutMs` is the time of the scenario itself. The run that starts BG3 gets 180 more seconds for the launch and the save load. The time of a character-creation scenario includes its launch.
+
 The run fails if any assertion fails, if a required assertion is missing, or if cleanup does not complete. The harness mod must appear before the owner mod in the fixture's `requiredMods.ordered`.
 
 The context passed to `Run` offers:
 
 - `Assert(id, passed, message, expected, actual)`, `Finish()`, `Error(code, message)`.
 - `Checkpoint(phase, fields)`: small diagnostic records kept even when the game crashes.
-- `Defer(callback)`: compensation run in reverse order during cleanup. `DeferCheck(label, predicate)` waits up to 5 s for asynchronous cleanup. `BeforeCleanup(label, predicate)` holds compensations until a pending client task closes.
-- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastZoneAtActor`, `EndForceTurnBasedTurn` and `OnForceTurnBasedRound`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
+- `Defer(callback)`: compensation run in reverse order during cleanup. `DeferCheck(label, predicate)` waits up to 5 s for asynchronous cleanup. `BeforeCleanup(label, predicate)` holds compensations for up to 20 s until a pending task closes; its predicate may return `true, { Fault = "reason" }` to release them and still fail the run. When the scenario had already failed, that error stays first in the result and the cleanup failure is added behind it. All three also work in campaigns that are discarded.
+- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
+- `OwnsActor(actor)` and `OwnedCharacters()`: what the fixtures of this run spawned.
+- `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
 - `GetDeadlineEpochMs()`, `GetCreationPlan()` and, for character-creation scenarios with `create-test-fixture`, `RequestTestSave()`.
 
 `TestHarness.ExtendContext(function(context, run) ... end)` adds your own operations to every context. `run` exposes the validated `Command`, `IsActive()`, `OwnsFixture(fixture)` and `EpochMilliseconds()`. Extensions cannot replace the core methods. On the client, `Mods.BG3InGameHarness.ClientHarness.NewCampaignUI` and `.RuntimeUI` give extensions the same authorization checks the harness uses.
 
+#### Fixture casts
+
+- Every cast request carries its own GUID. Without one BG3 accepts a reaction to the cast but does not apply the damage it reduces. `{ Identified = false }` as last argument of `CastSpell` sends it without one.
+- BG3 answers `CantCast` to a spell that was just unlocked, or to a caster that just got a boost. The fixture delays the request until about 600 ms after the change. For a request you build yourself, use `WhenSettled(actor, spell, send, targets)` and `RuntimeFixture.SendCastRequest(request)`.
+- `{ SourceType = "Boost" }` picks one grant when the caster has the spell more than once. `CastSpellTargets(actor, spell, targets, { Repeated = true })` accepts the same target several times.
+- `CastSpellAtPosition(actor, spell, position, aim, { Paid = true })` sends a ground spell as a client request, so BG3 charges its costs. `CastFlightAtPosition(actor, spell, position)` does the same for a jump or flight.
+- `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.
+- While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the reason.
+- Cleanup waits until BG3 finished building every spawned character. Deleting one earlier closes the game.
+
 ### Character-creation scenarios
 
-`"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class, race, subrace and race passive. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
+`"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class (`classUuid`), race, subrace and race passive (`racePassiveId`). For a race that offers several passives at once, use `racePassiveGroups` instead of `racePassiveId`: one or two entries such as `{ "capacity": 2, "passiveIds": ["MyMod_TraitA", "MyMod_TraitB"] }`, where `capacity` (1 to 9) is the number of picks of that selector and must equal the number of IDs. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. It closes the two tutorial questions that BG3 may open during creation. Any other message box is described in the error of the run and left alone. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
 
 ## Display modes
 
@@ -215,7 +268,7 @@ The client side that asks for pointer input (`RuntimeUI.ReportSpellPointer`) has
 - **Mod configuration restored byte for byte.** `modsettings.lsx` and `ScriptExtenderSettings.json` are replaced for the run and restored from the exact original bytes afterwards. If another program changed either file meanwhile, the runner fails instead of overwriting it.
 - **Steam Cloud left as it was.** Cloud sync for BG3 is disabled through a journal before launch and restored afterwards, including after a crashed run.
 - **Run lock.** One run at a time, guarded by `flock` on a stable file. Abandoned locks are recovered only after strict age and identity checks.
-- **Only its own process.** The runner records the PID and start time of the BG3 it launched and only ever terminates that process. It refuses to start if another BG3 is running. The one exception is Script Extender's `CrashReporter.exe` after a crash dump from that launch: it keeps the Steam AppID session open, so the runner closes it, but only when it descends from the Steam `reaper` recorded above that BG3 while it was alive and started after it.
+- **Only its own process.** The runner records the PID and start time of the BG3 it launched and only ever terminates that process. It refuses to start if another BG3 is running. The exceptions are two helpers that keep the Steam AppID session open: Script Extender's `CrashReporter.exe` after a crash dump from that launch, and the `dxdiag.exe` that BG3 starts at every launch and that can hang. The runner closes them, but only when they descend from the Steam `reaper` recorded above that BG3 while it was alive and started after it.
 - **Crash marker.** BG3 can leave an empty `ModCrashSanityCheck` folder after an unclean exit, which disables mods on the next start. The runner removes only that exact empty directory and refuses anything else.
 
 ## Development
