@@ -42,8 +42,15 @@ local function world()
         local spell, caster = request.Spell.Prototype, request.Caster
         w.Sent[#w.Sent + 1] = { Spell = spell, Caster = caster.Uuid, At = w.Now }
         local refused = w.Now - w.Changed[caster.Uuid] < w.Fresh and 'CantCast' or w.Refuse
+        local action = refused and 0 or 77
+        -- Its own effect takes the spell from the caster.
+        if w.Spends == spell and not refused then
+            refused = 'CantCast'
+            for index, row in ipairs(caster.SpellBook.Spells) do if row.Id.Prototype == spell then table.remove(caster.SpellBook.Spells, index); break end end
+        end
+        if w.Cut and not refused then refused = w.Cut end
         wait(60, function()
-            local handle = { SpellCastState = { Caster = caster, SpellId = request.Spell, Targets = request.Targets }, ServerSpellCastState = { StoryActionId = refused and 0 or 77 } }
+            local handle = { SpellCastState = { Caster = caster, SpellId = request.Spell, Targets = request.Targets }, ServerSpellCastState = { StoryActionId = action } }
             for _, fn in ipairs(created.SpellCastFinishedEvent or {}) do fn(handle, 'SpellCastFinishedEvent', { Result = refused or 'None' }) end
             local list = refused and w.Failed or w.Casted
             list[#list + 1] = spell
@@ -176,6 +183,43 @@ test('a cast that goes through and a cast of another run leave nothing', functio
     w.Fixture.Create({ Defer = function() end, DeferCheck = function() end, Error = function() end }):CastSpell(FOE, PUNCH, AVATAR)
     w.Run(1000)
     assert(#w.Failed == 1 and w.Rows == nil, 'the watch ended with its run')
+end)
+test('a cast that takes its own spell away is told from a refused one', function()
+    local w = world()
+    local fixture
+    w.Start(function(context) fixture = w.Fixture.Create(context) end)
+    assert(not w.Refusals.SpentItself(FOE, PUNCH), 'nothing was cast yet')
+    -- Refused before it began, and cut while it ran with the spell still in the book.
+    w.Refuse = 'CantCast'; fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(1000)
+    assert(not w.Refusals.SpentItself(FOE, PUNCH), 'a refused cast passed for one that ran')
+    w.Refuse, w.Cut = nil, 'CantCast'; fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(1000)
+    assert(not w.Refusals.SpentItself(FOE, PUNCH), 'a cast that BG3 cut passed for one that spent itself')
+    -- The spell left the book for another reason: before a refused cast began, or while BG3 cut a running one.
+    local spells = w.Entities[FOE].SpellBook.Spells
+    local function lost(refuse, cut)
+        w.Refuse, w.Cut = refuse, cut
+        fixture:CastSpell(FOE, PUNCH, AVATAR)
+        w.Entities[FOE].SpellBook.Spells = {}
+        w.Run(1000)
+        w.Entities[FOE].SpellBook.Spells = spells
+        assert(#w.Rows[#w.Rows].Book == 0 and w.Rows[#w.Rows].Spent == nil)
+        return w.Refusals.SpentItself(FOE, PUNCH)
+    end
+    assert(not lost('CantCast', nil) and w.Rows[3].Action == 0, 'a refused cast without its spell passed for one that ran')
+    assert(not lost(nil, 'InvalidTarget') and w.Rows[4].Action == 77, 'a cast cut for another reason passed for one that spent itself')
+    w.Refuse, w.Cut, w.Spends = nil, nil, PUNCH; fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(1000)
+    assert(w.Refusals.SpentItself(FOE, PUNCH) and not w.Refusals.SpentItself(FOE, FLY) and not w.Refusals.SpentItself(AVATAR, PUNCH))
+    assert(#w.Rows == 5 and w.Rows[5].Spent == true and w.Rows[5].Action == 77 and w.Rows[1].Spent == nil and w.Rows[2].Spent == nil)
+    w.Context:Assert('effect', false, 'm')
+    local _, told = w.Asserts.effect.Actual:gsub('it ran, and its caster no longer had the spell', '')
+    assert(told == 1, w.Asserts.effect.Actual)
+    -- The next cast of the same spell counts by itself.
+    w.Spends = nil
+    table.insert(w.Entities[FOE].SpellBook.Spells, { Id = { Prototype = PUNCH, OriginatorPrototype = PUNCH, SourceType = 'Boost', Source = FOE, ProgressionSource = FOE }, PrepareType = 'AlwaysPrepared' })
+    fixture:CastSpell(FOE, PUNCH, AVATAR); w.Run(3000)
+    assert(#w.Casted == 1 and not w.Refusals.SpentItself(FOE, PUNCH), 'the mark outlived its cast')
+    for _, fn in ipairs(w.Deferred) do fn() end
+    assert(not w.Refusals.SpentItself(FOE, PUNCH), 'the watch ended with its run')
 end)
 test('an assertion that passes stays as it was, and a long value keeps the reason', function()
     local w = world()

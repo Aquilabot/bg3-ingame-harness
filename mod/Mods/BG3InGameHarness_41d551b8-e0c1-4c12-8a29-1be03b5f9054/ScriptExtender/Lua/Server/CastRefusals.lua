@@ -3,6 +3,8 @@
 -- with a reason is written to the log with what a refusal depends on, and the assertion or the error
 -- that fails afterwards carries the last reasons in its own text. An assertion that passes is left
 -- alone, so a scenario that expects a refusal ends as before.
+-- One CastSpellFailed is no failure: a spell whose own effect takes away the status that unlocks it
+-- runs whole, and BG3 then closes it with CantCast because its caster no longer has the spell.
 local Refusals = { KEEP = 40, SHOWN = 3 }
 -- The harness cuts the actual value of an assertion and refuses a longer message here, and the reasons
 -- take at most this much of it.
@@ -67,8 +69,11 @@ end
 
 local function note(handle, component)
     local result = label(component.Result)
-    if result == "None" then return end
     local cast = Ext.Entity.Get(handle)
+    if result == "None" then
+        try(function() run.Spent[canonical(cast.SpellCastState.Caster) .. "|" .. tostring(cast.SpellCastState.SpellId.Prototype)] = nil end)
+        return
+    end
     local state = cast.SpellCastState
     local caster, spell = state.Caster, tostring(state.SpellId.Prototype)
     local who = canonical(caster)
@@ -82,6 +87,9 @@ local function note(handle, component)
         Book = try(function() return book(caster, spell) end), Has = try(function() return resources(caster, costs) end),
         Targets = {} }
     try(function() for _, entry in pairs(state.Targets) do row.Targets[#row.Targets + 1] = target(entry, from) end end)
+    -- It began, and at its end the SpellBook of the caster does not list it.
+    row.Spent = result == "CantCast" and (row.Action or 0) > 0 and row.Book ~= nil and #row.Book == 0 or nil
+    if who ~= nil then run.Spent[who .. "|" .. spell] = row.Spent end
     -- The creatures of the level cast too: the log ends at KEEP rows and the last ones are always known.
     run.Count = run.Count + 1
     run.Rows[#run.Rows + 1] = row
@@ -106,14 +114,22 @@ local function reasons(own)
     local parts = {}
     for index, row in ipairs(own.Rows) do
         parts[index] = row.Result .. " " .. row.Spell .. " of " .. tostring(row.Caster) .. " action " .. tostring(row.Action)
+            .. (row.Spent and " (it ran, and its caster no longer had the spell)" or "")
     end
     return ("BG3 ended " .. own.Count .. " cast(s) with a reason: " .. table.concat(parts, "; ")):sub(1, TOLD)
+end
+
+-- Whether the last cast of `spell` by `caster` in this scenario began and was closed because the caster
+-- no longer had the spell. Count it as a cast that went through once its effect is proved.
+function Refusals.SpentItself(caster, spell)
+    local who = canonical(caster)
+    return run ~= nil and who ~= nil and run.Spent[who .. "|" .. tostring(spell)] == true
 end
 
 -- Watches the casts of one scenario until its cleanup.
 function Refusals.Watch(context, scenario)
     if watches[context] then return end
-    local own = { Scenario = scenario, Rows = {}, Count = 0, Since = Ext.Timer.MonotonicTime() }
+    local own = { Scenario = scenario, Rows = {}, Count = 0, Spent = {}, Since = Ext.Timer.MonotonicTime() }
     watches[context], run = true, own
     listen()
     local assertion, failure = context.Assert, context.Error
