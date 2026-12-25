@@ -262,6 +262,18 @@ The rule is read in the executable of BG3 4.1.1.7854485 (Steam build 27290467): 
 
 In the game, with Script Extender 33.0.0.0, two runs that aimed about 1.1 m from a creature on a diagonal were refused with `InvalidTarget`. Two earlier runs that aimed there 0.24 m above the floor did not jump either, but their reason was not recorded. One run that aimed about 1.39 m away, where `Shut` gave an empty list, was accepted. A teleport with `CanStand` does not follow this rule: BG3 accepted one onto a tile that `Shut` would refuse, in the one run that tried it.
 
+#### Turns outside a fight
+
+A scenario that reads a cost needs a turn: outside one, BG3 gives a spent action, bonus action or reaction back before you can read it. `Osi.ForceTurnBasedMode(host, 1)` opens one without a fight. Leave the mode again in a `BeforeCleanup`, and ask once more every 2 s, because BG3 can lose a request made while the world acts.
+
+In that mode a turn lasts as long as its player holds it, and seconds are no turns:
+
+- `WaitUntil` and the timers of Script Extender go on while the turn is held, and a status with a duration in turns does not. To let turns pass, call `fixture:EndForceTurnBasedTurn(host)` and count the callbacks of `fixture:OnForceTurnBasedRound(callback)`. A rule of your mod that counts 6 s as one turn needs the same care.
+- BG3 sends no `TurnStarted` and no `TurnEnded`. When the players end their turn it takes away at once the statuses that end with the turn, and 6 s later it raises `FTBRoundEndedEvent` together with `FTBPlayersTurnStartedEvent`. Both carry no creature and live for one frame, so only `Ext.Entity.OnCreateDeferred` hears them. Leaving the mode in the middle of a round may raise neither.
+- `Osi.IsInForceTurnBasedMode` answers `nil` for an NPC. The `IsInFTB` component is on every creature of the mode.
+
+Measured in the private project on BG3 4.1.1.7854485 and earlier builds. No run measured the first point by itself.
+
 #### Reactions
 
 `ProbeInterrupt` runs `trigger` and follows the one reaction it must cause. Each run may use it once, in a runtime scenario:
