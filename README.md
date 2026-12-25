@@ -489,6 +489,28 @@ end)
 
 In BG3, `StatusRemoved` of the replaced row came 1 to 33 ms after `StatusApplied` of the new one. `Replaced` answered `true` in all 7 renewals and `false` in all 7 real ends that were heard.
 
+#### Two applications of a status in one tick
+
+When a rule asks twice for the same status on one creature in one tick, for example because two attacks land together, the second one may do nothing. BG3 puts everything that was asked for since its last update in the list of the creature before the first of it takes effect. Then the fields of the status decide, whoever caused it:
+
+| Field | Compares | What acts |
+| --- | --- | --- |
+| `StackType` `Ignore` | the same status | the one that is there; the new one is dropped |
+| `StackType` `Overwrite` | the same status | the last one |
+| `StackType` `Additive` | the same status | the one that is there, which lasts longer; the new one never acts while it lives |
+| `StackType` `Deactivate` | the same status | none: the one that is there goes and the new one is dropped |
+| `StackId` | any status with that `StackId` | with equal `StackPriority` and duration, the first. A higher priority wins, then the longer duration, and one without end yields to one that ends |
+| neither | nothing | every one |
+
+So a status that pays damage or healing needs neither field. To ask again a little later is not safe with `Additive`: a status of zero duration was still there after 45 to 90 ms or 480 to 545 ms. And do not count payments with `StatusApplied`, because Osiris also hears it for a row that a `StackId` keeps from acting. In one run it came three times in 3 ms and `StatusRemoved` once.
+
+The table is read in the executable of BG3 4.1.1.7854485. The game showed one case of it: two payments of 4 damage in one tick, by a status with a `StackId`, left 4. The other rows were not measured. For your offline tests `lua-tests/fixtures/status-law.lua` answers which application acts, and needs nothing else of this repository:
+
+```lua
+local law = dofile("status-law.lua").New({ Now = clock, Field = function(status, field) return STATS[status][field] end })
+local acts, told, ended = law:Acts(target, "MYMOD_BURST", 0, source) -- told: StatusApplied is raised
+```
+
 #### Is a cast over?
 
 A rule that marks a creature while a cast lives cannot wait for `SpellCastState` to go away: in one run it was still on the entity of the cast 1.5 s after `CastedSpell`, and the mark met the rolls of the next cast. `SpellCastFinishedEvent` comes on the same entity when the cast ends, with `None` as its result, and when BG3 refuses it, with the reason.
