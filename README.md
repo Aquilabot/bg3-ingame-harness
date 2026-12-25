@@ -224,7 +224,7 @@ The context passed to `Run` offers:
 - `Assert(id, passed, message, expected, actual)`, `Finish()`, `Error(code, message)`.
 - `Checkpoint(phase, fields)`: small diagnostic records kept even when the game crashes.
 - `Defer(callback)`: compensation run in reverse order during cleanup. `DeferCheck(label, predicate)` waits up to 5 s for asynchronous cleanup. `BeforeCleanup(label, predicate)` holds compensations for up to 20 s until a pending task closes; its predicate may return `true, { Fault = "reason" }` to release them and still fail the run. When the scenario had already failed, that error stays first in the result and the cleanup failure is added behind it. All three also work in campaigns that are discarded.
-- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `LendHost`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
+- `CreateFixture()`: a scope for temporary changes, only in runtime scenarios that never save (or new campaigns that are discarded). It offers `PrepareActor`, `WaitUntil`, `SpawnNear`, `Boost`, `CastSpell`, `CastSpellTargets`, `CastSpellAtPosition`, `CastFlightAtPosition`, `CastZoneAtActor`, `WhenSettled`, `WhenSized`, `WhenSighted`, `EndForceTurnBasedTurn`, `OnForceTurnBasedRound`, `LendHost`, `OwnsActor` and `OwnedCharacters`. Each change registers its own undo before it is applied. Casts go through `ServerCastRequest` so the engine keeps its normal costs and validation.
 - `OwnsActor(actor)` and `OwnedCharacters()`: what the fixtures of this run spawned.
 - `SetCreatedAvatar(actor)`: in a new campaign, names the avatar it created, so the fixtures wait for its new spells to settle before a cast.
 - `WaitForIntro(actor, ready)`: in a new campaign, waits until its opening dialogues are over. See [The intro of a new campaign](#the-intro-of-a-new-campaign).
@@ -244,6 +244,15 @@ The context passed to `Run` offers:
 - `SpawnNear` takes `Dry = true` to refuse ground in water, and `Companions` to find a place that also has room for actors you will spawn around it.
 - While a run has a fixture, a cast that BG3 ends with a reason is logged as `[BG3 In-Game Harness cast refused]` with the spell, costs, resources and targets. The next failed assertion or error repeats the last three reasons, even behind a long value; one that passes is left alone. The log stops after 40 refusals and the reasons do not. The words of the reason, such as `InvalidTarget` or `CantCast`, are those of BG3 4.1.1.7854485 (Steam build 27290467) through Script Extender 33.0.0.0.
 - Cleanup waits until BG3 finished building every spawned character. Deleting one earlier closes the game.
+
+##### What a new creature or object does not have yet
+
+BG3 fills in what it creates over some ticks, and what you read before that is wrong without an error:
+
+- **Size.** A new object or creature starts with `Size.None`, and every size condition of the stats is false for it. Two runs of the private project asked `not SizeEqualOrGreater(Size.Small)` right after they created a Medium object, and BG3 allowed it. Wait first: `fixture:WhenSized({ object }, function(sizes) ... end)`, where `sizes[object]` goes from 0 (Tiny) to 5. That the missing size was the cause is read in the executable and not measured. An object whose stats name no `GameSize` gets one from its weight: a light one read Tiny in both runs.
+- **Sight.** `SightData.DarkvisionRange` reads 0 in the tick that creates a character. After that BG3 gives 2 m to one without Darkvision (`RuntimeFixture.BASE_DARKVISION`), measured in several created avatars, a saved host and a spawned character. It is a floor: with a Darkvision of 18 m the reading is 18. So "has no Darkvision" means 2 at most, and never 0. `fixture:WhenSighted(actor, function(ranges) ... end)` waits for the reading.
+
+Both take one UUID or a list, and a timeout in milliseconds as last argument (5000 by default) after which the run ends with the names. The numbers are from BG3 4.1.1.7854485 with Script Extender 33.0.0.0. The two waits themselves have only run in the offline tests.
 
 ##### Where a jump may land
 

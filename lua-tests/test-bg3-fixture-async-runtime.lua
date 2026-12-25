@@ -519,4 +519,51 @@ do
     Ext.Entity.Get, Osi.Exists, Osi.HasPassive, Osi.AddPassive = saved.Get, saved.Exists, saved.HasPassive, saved.AddPassive
     print("BG3 spawned actor preparation: " .. cases .. " cases passed")
 end
+
+-- What BG3 publishes some ticks after an object or a creature appears.
+do
+    local OBJECT, CREATURE = "aaaaaaaa-bbbb-cccc-dddd-000000000001", "aaaaaaaa-bbbb-cccc-dddd-000000000002"
+    local saved, cases = Ext.Entity.Get, 0
+    local entities
+    Ext.Entity.Get = function(id) return entities[id] end
+    local function world() entities = { [OBJECT] = { ObjectSize = { Size = -1 } }, [CREATURE] = { ObjectSize = { Size = -1 }, SightData = { DarkvisionRange = 0 } } } end
+    local function case(run) world(); run(reset()); cases = cases + 1; close() end
+    case(function(current)
+        local sizes, count = nil, 0
+        current:WhenSized({ OBJECT, CREATURE }, function(values) sizes, count = values, count + 1 end)
+        schedule(40, function() entities[OBJECT].ObjectSize.Size = 0 end)
+        schedule(220, function() entities[CREATURE].ObjectSize.Size = 2 end)
+        advance(200); assert(sizes == nil, "a creature of Size.None passed for one with a size")
+        advance(400); assert(count == 1 and sizes[OBJECT] == 0 and sizes[CREATURE] == 2 and #errors == 0)
+    end)
+    case(function(current)
+        entities[OBJECT].ObjectSize.Size = 0
+        local size
+        current:WhenSized(OBJECT, function(values) size = values[OBJECT] end)
+        assert(size == 0, "a Tiny object that has its size was made to wait")
+    end)
+    case(function(current)
+        current:WhenSized(OBJECT, function() error("an object without a size passed") end)
+        advance(6000)
+        assert(#errors == 1 and errors[1].Code == "fixture-readiness-timeout" and errors[1].Message:find("Size published of " .. OBJECT, 1, true))
+    end)
+    case(function(current)
+        entities[OBJECT].ObjectSize = nil
+        assert(RuntimeFixture.PublishedSize(OBJECT) == nil and RuntimeFixture.PublishedSize("gone") == nil)
+        entities[CREATURE].ObjectSize.Size = 255
+        assert(RuntimeFixture.PublishedSize(CREATURE) == nil, "a None read as an unsigned byte is no size")
+        assert(not pcall(current.WhenSized, current, {}, function() end) and not pcall(current.WhenSized, current, OBJECT))
+    end)
+    case(function(current)
+        local ranges
+        current:WhenSighted(CREATURE, function(values) ranges = values end)
+        schedule(100, function() entities[CREATURE].SightData.DarkvisionRange = 2.0 end)
+        assert(ranges == nil, "the 0 of the first tick passed for a range")
+        advance(300); assert(ranges[CREATURE] == RuntimeFixture.BASE_DARKVISION and #errors == 0)
+        -- An object has no sight.
+        assert(RuntimeFixture.PublishedDarkvision(OBJECT) == nil)
+    end)
+    Ext.Entity.Get = saved
+    print("BG3 published size and sight: " .. cases .. " cases passed")
+end
 print("BG3 asynchronous runtime fixture tests passed")

@@ -58,6 +58,24 @@ function RuntimeFixture.SendCastRequest(request, options)
     queue[#queue + 1] = request
 end
 
+-- What BG3 has published of an object or a creature that has just appeared, or nil while it has not.
+-- A new one starts with Size.None (-1) and has its size some ticks later: until then every size
+-- condition is false for it, "Medium or larger" as well as "Small or smaller". 0 is Tiny, 5 Gargantuan.
+function RuntimeFixture.PublishedSize(object)
+    local entity = Ext.Entity.Get(object)
+    local size = entity ~= nil and entity.ObjectSize ~= nil and tonumber(entity.ObjectSize.Size) or nil
+    return size ~= nil and size >= 0 and size <= 5 and size or nil
+end
+
+-- DarkvisionRange in metres. It reads 0 in the tick that creates a character and BASE_DARKVISION in one
+-- without Darkvision afterwards. That is a floor: a Darkvision of 18 m reads 18, not 20.
+RuntimeFixture.BASE_DARKVISION = 2
+function RuntimeFixture.PublishedDarkvision(actor)
+    local entity = Ext.Entity.Get(actor)
+    local range = entity ~= nil and entity.SightData ~= nil and tonumber(entity.SightData.DarkvisionRange) or nil
+    return range ~= nil and range > 0 and range or nil
+end
+
 local MAX_CAST_TARGETS = 8
 
 local function isFinite(value)
@@ -607,6 +625,31 @@ function RuntimeFixture.Create(context)
             end
         end
         poll()
+    end
+
+    -- Waits until BG3 has published `read` of every one of `objects`, a UUID or a list of them, and
+    -- calls ready({ [uuid] = value }). One that never gets it ends the run with its name.
+    local function whenPublished(what, read, objects, ready, timeoutMs)
+        requireOpen()
+        local list = {}
+        for index, object in ipairs(type(objects) == "table" and objects or { objects }) do list[index] = requireActor(object) end
+        if #list == 0 or #list > 32 or type(ready) ~= "function" then
+            error("Fixture " .. what .. " wait requires 1 to 32 UUIDs and a callback")
+        end
+        local values = {}
+        scope:WaitUntil(what .. " published of " .. table.concat(list, ","):sub(1, 900), function()
+            for _, object in ipairs(list) do
+                values[object] = read(object)
+                if values[object] == nil then return false end
+            end
+            return true
+        end, function() ready(values) end, timeoutMs)
+    end
+    function scope:WhenSized(objects, ready, timeoutMs)
+        whenPublished("Size", RuntimeFixture.PublishedSize, objects, ready, timeoutMs)
+    end
+    function scope:WhenSighted(actors, ready, timeoutMs)
+        whenPublished("Sight", RuntimeFixture.PublishedDarkvision, actors, ready, timeoutMs)
     end
 
     -- While the host is in Force Turn Based, BG3 keeps an NPC's request in its queue for as
