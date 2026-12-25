@@ -296,6 +296,34 @@ drops:Ask(dagger)
 
 Each item gets its next order after 1 s and is given up after 5 s with a warning. `drops:Empty(items, give, done)` lets go of everything that `items()` returns, and hands what will not fall to `give(item)`. `ordered.Native(paused)` takes a function that says whether a level is changing: BG3 answers then that nothing exists.
 
+#### Reading, skipping and halving a functor
+
+Script Extender raises `ExecuteFunctor` right before BG3 runs a list of functors and `AfterExecuteFunctor` right after. The functors belong to the stats entry, so a change made there has to be undone, also when executions nest. `FunctorGate` does both:
+
+```lua
+local Gate = Mods.BG3InGameHarness.FunctorGate
+local gate = Gate.Create({ RegainHitPoints = true, Kill = true }, function(row)
+    if not isCursed(row.Receiver) then return nil end   -- runs as written
+    return row.Kind == "Kill" and "skip" or "half"
+end, Ext.Utils.PrintWarning)
+Ext.Events.ExecuteFunctor:Subscribe(gate.Execute)
+Ext.Events.AfterExecuteFunctor:Subscribe(gate.After)
+```
+
+`row` also has `Healer` (who causes it), `Status` (what an `ApplyStatus` applies), `Origin` (the status that runs the functor) and `Conditional`. `Receiver` and `Healer` are entities of the event: do not keep them. `Gate.Describe(event)` returns the whole event as plain values for a log or a checkpoint.
+
+Each of these trials ran twice in BG3 with the same result:
+
+| Functor | Verdict | Result | Next execution without verdict |
+| --- | --- | --- | --- |
+| `RegainHitPoints(25)` | `half` | 12 hit points | 25 |
+| `RegainHitPoints(Level+24)` | `half` | 12, from `(Level+24)/2` | not tried |
+| `RegainHitPoints(25)` | `skip` | 0 | 25 |
+| `Kill()` | `skip` | alive, same hit points | killed |
+| `ApplyStatus(...)` | `skip` | not applied | applied |
+
+Other functor types were not tried. Inside `AfterExecuteFunctor` the hit points of a healed creature still show the value from before the heal; those of a killed one already show 0.
+
 ### Character-creation scenarios
 
 `"launch": { "kind": "character-creation", "creationPlan": { ... } }` starts a new campaign instead of loading a save. The plan selects a background by UUID, and optionally a class (`classUuid`), race, subrace and race passive (`racePassiveId`). For a race that offers several passives at once, use `racePassiveGroups` instead of `racePassiveId`: one or two entries such as `{ "capacity": 2, "passiveIds": ["MyMod_TraitA", "MyMod_TraitB"] }`, where `capacity` (1 to 9) is the number of picks of that selector and must equal the number of IDs. The client drives the menus through Noesis commands, skips intro movies and confirms the avatar. It closes the two tutorial questions that BG3 may open during creation. Any other message box is described in the error of the run and left alone. `create-test-fixture` keeps exactly one new save after all assertions pass; `discard-campaign` closes the game without saving. Creation scenarios declare their own `requiredMods` and need a mod that skips the opening sequence (`requiredTransitionModUuid`).
